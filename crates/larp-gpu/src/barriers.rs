@@ -1119,6 +1119,13 @@ pub(crate) fn sync_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result
     Ok(())
 }
 
+/// Order prior accesses before a copy in a raw internal command list,
+/// using the same enhanced-barrier model as the title lists.
+pub(crate) fn copy_before_on(list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+    record(&list.cast()?, &[Wait::CopyBefore.global()], &[]);
+    Ok(())
+}
+
 /// What `crate::barriers` keeps of a host list's draws and barrier calls
 /// (`crate::host::HostList::barrier_marks`), for the list numbered `id`
 /// ([`HostList::id`]): taken anew when the number is not the list's now.
