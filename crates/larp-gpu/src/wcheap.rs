@@ -811,11 +811,7 @@ pub fn unlocking(lock: Lock) {
     }
     // A readback object: a CPU write found at the close goes up whole.
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
-        crate::copyback::if matches!(lock.mode, 4 | 5) {
-            readbacks::closing_write(&rb);
-        } else {
-            readbacks::closing(&rb);
-        }
+        crate::copyback::readbacks::closing(&rb);
         return;
     }
     // A buffer object of `crate::bufobj`: the whole object goes up from
