@@ -688,6 +688,26 @@ pub fn locked(lock: Lock) {
     if lock.ptr == 0 || lock.size == 0 {
         return;
     }
+    // Observe actual CPU access before any ownership-specific early return.
+    // Mode 3 is read-write, not a pure upload.
+    #[cfg(feature = "diagnostics")]
+    if let Some(resource) = lock.resource {
+        static COUNTS: [AtomicU64; 160] = [const { AtomicU64::new(0) }; 160];
+        static BYTES: [AtomicU64; 160] = [const { AtomicU64::new(0) }; 160];
+        if (1..=5).contains(&lock.mode) {
+            let cpu_kind = usize::from(resource.mem_flags & 3);
+            let gpu_kind = usize::from((resource.mem_flags >> 3) & 3);
+            let texture = resource.texture();
+            let index = ((gpu_kind * 4 + cpu_kind) * 2 + usize::from(texture)) * 5
+                + usize::from(lock.mode - 1);
+            let count = COUNTS[index].fetch_add(1, Relaxed).wrapping_add(1);
+            let bytes = BYTES[index].fetch_add(lock.size as u64, Relaxed).wrapping_add(lock.size as u64);
+            if count.is_power_of_two() {
+                tracing::debug!(cpu_kind, gpu_kind, texture, mode = lock.mode,
+                    bind = resource.bind, count, bytes, "RAGE CPU resource access");
+            }
+        }
+    }
     // A readback object: a read lock finds the newest copy landed, counted
     // by what that is (`crate::copyback::readbacks`).
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
