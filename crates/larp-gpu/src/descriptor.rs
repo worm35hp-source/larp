@@ -66,6 +66,12 @@ pub(crate) struct Heap {
     storage: Arc<HeapStorage>,
 }
 
+impl Heap {
+    pub(crate) fn retain_storage(&self) -> Arc<HeapStorage> {
+        self.storage.clone()
+    }
+}
+
 impl std::ops::Deref for Heap {
     type Target = HeapStorage;
 
@@ -198,6 +204,7 @@ struct HeapRange {
     start: u64,
     end: u64,
     key: usize,
+    published: bool,
     storage: Weak<HeapStorage>,
 }
 
@@ -210,7 +217,8 @@ fn shader_slot(handle: u64) -> Option<(Arc<HeapStorage>, u32)> {
     let storage = {
         let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
         heaps.iter().find_map(|h| {
-            (h.start..h.end).contains(&handle).then(|| h.storage.upgrade()).flatten()
+            (h.published && (h.start..h.end).contains(&handle))
+                .then(|| h.storage.upgrade()).flatten()
         })
     }?;
     let index = storage.index(handle)?;
@@ -368,12 +376,20 @@ impl Drop for Heap {
         // The title object is going away: stop new lookups immediately.
         // Existing lookups own an Arc and can finish without this lock.
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|h| h.key != key);
+        if let Some(entry) = heaps.iter_mut().find(|h| h.key == key) {
+            entry.published = false;
+        }
     }
 }
 
 impl Drop for HeapStorage {
     fn drop(&mut self) {
+        // A retired heap can still be held by a submitted command list.
+        // Its key remains usable for returning dynamic slots until now.
+        {
+            let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+            heaps.retain(|h| h.key != self.key);
+        }
         // Both caches are keyed by HostHeap's address. Remove them before
         // the allocation can be reused, after the last lookup has finished.
         if let Some(Some(host)) = self.host.get() {
@@ -1981,6 +1997,7 @@ pub(crate) extern "system" fn create_heap(
             start,
             end: start + size,
             key: heap.key(),
+            published: true,
             storage: Arc::downgrade(&heap.storage),
         });
     }
@@ -2025,15 +2042,29 @@ mod tests {
     fn heap_storage_outlives_the_console_object_and_keys_are_not_reused() {
         let old = super::test_view_heap();
         let key = old.key();
-        let pinned = old.storage.clone();
+        let pinned = old.retain_storage();
         let weak = super::Arc::downgrade(&pinned);
+        // The fake address is used only for registry lookup, not memory access.
+        let start = u64::MAX - 4095;
+        {
+            let mut heaps = super::SHADER_HEAPS.write().unwrap();
+            heaps.push(super::HeapRange {
+                start, end: start + 32, key, published: true, storage: weak.clone(),
+            });
+        }
+        assert!(super::shader_slot(start).is_none()); // fake storage's own base is 0
         drop(old);
         assert!(weak.upgrade().is_some());
+        {
+            let heaps = super::SHADER_HEAPS.read().unwrap();
+            assert!(heaps.iter().any(|h| h.key == key && !h.published));
+        }
         assert_eq!(pinned.key(), key);
         let new = super::test_view_heap();
         assert_ne!(new.key(), key);
         drop(pinned);
         assert!(weak.upgrade().is_none());
+        assert!(!super::SHADER_HEAPS.read().unwrap().iter().any(|h| h.key == key));
     }
 
 
