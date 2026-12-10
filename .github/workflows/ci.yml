@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, amd-test, linux-test]
+    branches: [main, amd-test, linux-test, memory-manager-optimization, memory-optimization]
   pull_request:
     branches: [main, amd-test, linux-test]
   merge_group:
