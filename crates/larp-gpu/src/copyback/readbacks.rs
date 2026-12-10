@@ -63,7 +63,7 @@ pub(crate) struct Readback {
     /// Read-back buffers with the submission that last used each.
     buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
     /// The frames the copies in the air were sent in, oldest first.
-    in_air: Mutex<VecDeque<u64>>,
+    in_air: Mutex<VecDeque<(u64, u64)>>,
     /// The frame the last landed copy was sent in, plus one (0: none).
     landed_sent: AtomicU64,
     /// Copies sent (not the check's compares).
@@ -120,15 +120,19 @@ impl Readback {
     fn buffer(&self, host: &Host, number: u64) -> Option<ID3D12Resource> {
         const MOST: usize = 4;
         let finished = crate::host::finished();
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(b) = buffers.iter_mut().find(|(_, used)| *used <= finished) {
-            b.1 = number;
-            return Some(b.0.clone());
+        {
+            let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(b) = buffers.iter_mut().find(|(b, used)| *used <= finished && crate::host::references(b) == 1) {
+                b.1 = number;
+                return Some(b.0.clone());
+            }
         }
+        // Do not hold the pool lock across a driver allocation.
         let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
         crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
         add(BUFFERS, 1);
         add(BUFFER_BYTES, self.len as u64);
+        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         if buffers.len() < MOST {
             buffers.push((buffer.clone(), number));
         }
@@ -414,8 +418,19 @@ impl Copy {
 /// A copy recorded behind a submission, landed once it has run.
 pub(crate) struct Back {
     copy: Copy,
+    ticket: Option<u64>,
     /// The frame it was sent in.
     frame: u64,
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket else { return };
+        let mut in_air = self.copy.rb.in_air.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = in_air.iter().position(|&(id, _)| id == ticket) {
+            in_air.remove(i);
+        }
+    }
 }
 
 /// The ranges of readback objects the lists of `runs` declared written
@@ -516,35 +531,50 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
     if copies.is_empty() {
         return;
     }
+    static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
     let mut backs = Vec::with_capacity(copies.len());
     for c in copies {
         #[cfg(feature = "diagnostics")]
         let compare = c.verify.is_some();
         #[cfg(not(feature = "diagnostics"))]
         let compare = false;
-        if compare {
+        let ticket = if compare {
             #[cfg(feature = "diagnostics")]
             add(VERIFY_COPIES, 1);
+            None
         } else {
             add(COPIES, 1);
             add(COPY_BYTES, c.bytes());
             c.rb.sent.fetch_add(1, Relaxed);
-            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
-        }
-        backs.push(Back { copy: c, frame });
+            let id = NEXT_TICKET.fetch_add(1, Relaxed);
+            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back((id, frame));
+            Some(id)
+        };
+        backs.push(Back { copy: c, frame, ticket });
     }
     last.defer_readback_backs(backs);
 }
 
 /// The hash of the object's title memory now; `None` if not readable.
+const HASH_CHUNK: usize = 64 << 10;
+
 fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     thread_local! {
         static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
-        s.resize(rb.len, 0);
-        crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
+        s.resize(rb.len.min(HASH_CHUNK), 0);
+        let mut hash = blake3::Hasher::new();
+        let mut at = 0;
+        while at < rb.len {
+            let n = (rb.len - at).min(HASH_CHUNK);
+            let bytes = &mut s[..n];
+            if !crate::host::read_title((rb.start + at) as *const u8, bytes) { return None; }
+            hash.update(bytes);
+            at += n;
+        }
+        Some(*hash.finalize().as_bytes())
     })
 }
 
@@ -561,7 +591,7 @@ pub(crate) fn land(backs: Vec<Back>) {
             verify(c, v);
             continue;
         }
-        rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        // Back::drop removes the exact ticket after landing or cancellation.
         let waited = frame.saturating_sub(back.frame);
         add(LATENCY_FRAMES, waited);
         EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
@@ -593,7 +623,7 @@ pub(crate) fn land(backs: Vec<Back>) {
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
         rb.finish_land(title_hash(rb));
-        rb.landed_sent.store(back.frame + 1, Relaxed);
+        rb.landed_sent.fetch_max(back.frame.saturating_add(1), Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);
@@ -625,7 +655,7 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
         });
         return;
     }
-    let in_air = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().copied();
+    let in_air = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().map(|&(_, frame)| frame);
     let landed = rb.landed_sent.load(Relaxed);
     let frame = crate::frame::current();
     let found = match (landed, in_air) {
