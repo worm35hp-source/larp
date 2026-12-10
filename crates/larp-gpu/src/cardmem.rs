@@ -531,7 +531,9 @@ pub(crate) fn reserve_growth(bytes: u64) -> Option<GrowthReservation> {
             if !fits(used, bytes, f.target()) { return None; }
         }
         let bytes = if adaptive { bytes } else { 0 };
-        GROWING.fetch_add(bytes, Relaxed);
+        if bytes != 0 {
+            GROWING.fetch_add(bytes, Relaxed);
+        }
         Some(GrowthReservation(bytes))
     })
 }
@@ -541,6 +543,9 @@ pub(crate) fn reserve_growth(bytes: u64) -> Option<GrowthReservation> {
 pub(crate) struct GrowthReservation(u64);
 impl Drop for GrowthReservation {
     fn drop(&mut self) {
+        // With adaptive placement disabled the reservation carries no bytes.
+        // Do not reacquire the global budget lock for a no-op release.
+        if self.0 == 0 { return; }
         let _look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         GROWING.fetch_sub(self.0, Relaxed);
     }

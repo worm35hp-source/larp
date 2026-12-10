@@ -1636,6 +1636,22 @@ mod tests {
     }
 
     #[test]
+    fn write_window_remains_non_rebuildable_until_close_is_published() {
+        let object = make_obj(0x1000, 0x1000, Heap::WcHeap, false);
+        assert!(object.rebuildable());
+        lock_opened(&object);
+        assert!(object.lock_open());
+        assert!(!object.rebuildable());
+        lock_opened(&object);
+        assert!(lock_closing(&object));
+        assert!(object.lock_open(), "another writer is still open");
+        assert!(!object.rebuildable());
+        assert!(lock_closing(&object));
+        assert!(!object.lock_open());
+        assert!(object.rebuildable());
+    }
+
+    #[test]
     fn empty_registration_does_not_hide_live_buffer_or_replace_key() {
         let idx = ObjectIndex::new();
         let live = make_obj(0x1000, 0x1000, Heap::WcHeap, false);
