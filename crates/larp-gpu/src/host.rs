@@ -11330,6 +11330,9 @@ impl Host {
                 crate::heapfeed::send(self, this_submission);
             }
         }
+        for run in runs {
+            crate::copyback::readbacks::bind_submission(&mut run.deferred().readback_backs, this_submission);
+        }
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
