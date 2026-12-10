@@ -55,6 +55,7 @@ pub enum Target {
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
     CoherentTaken,
+    StrictIndirectWrites,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -85,6 +86,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv | Target::CoherentTaken => Some("off"),
+            Target::StrictIndirectWrites => Some("on"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
         }
@@ -107,6 +109,7 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::CoherentTaken
+            | Target::StrictIndirectWrites
             | Target::FirstPerson
             | Target::Language => false,
         }
@@ -479,6 +482,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("resource ownership is chosen during creation"),
         env: Some("LARP_COHERENT_TAKEN"),
+    },
+    Setting {
+        key: "strict_indirect_writes",
+        page: Page::Picture,
+        label: "Strict indirect GPU writes",
+        about: "Preserve writes through raw GPU addresses, including idle numbered buffers. On by default; may be slower. Off uses the former heuristic and can miss GPU writes. Restart required.",
+        target: Target::StrictIndirectWrites,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("indirect memory policy is fixed for the run"),
+        env: Some("LARP_RAGE_INDIRECT_WRITES"),
     },
     Setting {
         key: "first_person",
