@@ -821,7 +821,7 @@ pub fn unlocking(lock: Lock) {
         && let Some(object) = lock_object(&lock)
     {
         let seen = crate::bufobj::lock_closing(&object);
-        let how = if seen && lock.mode == 5 {
+        let how = if seen && matches!(lock.mode, 4 | 5) {
             crate::shadow::object_written_range(&object, Some((lock.ptr, lock.size)))
         } else {
             crate::shadow::object_written(&object)
@@ -850,7 +850,7 @@ pub fn unlocking(lock: Lock) {
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
-        let now = if lock.mode == 5 && seen == Some(true) {
+        let now = if matches!(lock.mode, 4 | 5) && seen == Some(true) {
             crate::shadow::taken_written_range(resource.memory as u64, Some((lock.ptr, lock.size)))
         } else {
             crate::shadow::taken_written(resource.memory as u64)
