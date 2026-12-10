@@ -2410,15 +2410,20 @@ impl Shadow {
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
         let mut parts = vec![self.inside(address, len)];
+        let mut rest = Vec::new();
         for &(a, e) in pending.iter() {
+            if parts.is_empty() {
+                break;
+            }
             // (Most declared ranges lie elsewhere in the copy. A closed
             // range has no bytes in the snapshot.)
             if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
                 continue;
             }
             let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
+            rest.clear();
+            rest.reserve(parts.len().saturating_add(1));
+            for (from, to) in parts.drain(..) {
                 if e <= from || a >= to {
                     rest.push((from, to));
                     continue;
@@ -2430,9 +2435,12 @@ impl Shadow {
                     rest.push((e, to));
                 }
             }
-            parts = rest;
+            std::mem::swap(&mut parts, &mut rest);
         }
         pending.push(range);
+        if parts.is_empty() {
+            return;
+        }
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         if self.mapped {
