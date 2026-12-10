@@ -3887,6 +3887,7 @@ pub(crate) enum Upload {
 /// submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) at: u64,
+    readback_generation: Option<u64>,
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
@@ -4034,7 +4035,7 @@ fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) {
                     OWNED_UPLOADS[2].fetch_add(1, Ordering::Relaxed);
                     OWNED_UPLOADS[3].fetch_add(len, Ordering::Relaxed);
                 }
-                sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at, len, arena });
+                sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at, len, arena, readback_generation: None });
                 OWNED_WAITING.store(true, Ordering::Release);
                 drop(sends);
                 drop(made);
@@ -4079,6 +4080,7 @@ fn owned_upload_held(
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    let mut readback_generation = None;
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4108,12 +4110,7 @@ fn owned_upload_held(
             // A readback object: what goes up is what the layer left on the
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
-                into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
+                readback_generation = Some(crate::copyback::readbacks::stage_upload(rb, into));
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
@@ -4125,7 +4122,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len, arena, readback_generation });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4146,6 +4143,9 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
+        if let (Some(rb), Some(generation)) = (&send.copy.readback, send.readback_generation) {
+            crate::copyback::readbacks::upload_drained(rb, generation);
+        }
     }
     sends
 }
