@@ -725,6 +725,9 @@ pub fn locked(lock: Lock) {
             object.leave(crate::bufobj::Leave::ReadLock);
         } else {
             crate::bufobj::lock_opened(&object);
+            if lock.mode == 4 {
+                crate::shadow::discard_object(&object, lock.ptr, lock.size);
+            }
         }
         return;
     }
@@ -837,7 +840,7 @@ pub fn unlocking(lock: Lock) {
         return;
     }
     let Some(resource) = lock.resource else { return };
-    if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
+    if !crate::regions::meets_wc_heap(lock.ptr, lock.size) && !is_taken(&resource) {
         return;
     }
     let seen = {
