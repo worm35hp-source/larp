@@ -1321,6 +1321,51 @@ fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
     regions.iter().filter(|r| r.base <= at && at - r.base < r.len).min_by_key(|r| r.len)
 }
 
+/// Placement hint only: never use reservation labels to skip synchronization.
+/// Unknown, mixed, or GPU-writable windows stay in shared memory in classified mode.
+pub(crate) fn cvv_read_only_window(at: usize, len: usize) -> bool {
+    let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+    cvv_read_only_range(&regions, at, len)
+}
+
+fn cvv_read_only_range(regions: &[Region], at: usize, len: usize) -> bool {
+    let Some(end) = at.checked_add(len) else { return false; };
+    if len == 0 { return false; }
+    let mut pos = at;
+    while pos < end {
+        let Some(r) = smallest(regions, pos) else { return false; };
+        if r.flags & 2 == 0 || !matches!(r.protect & 0x1_f800, 0x1000 | 0x8000) {
+            return false;
+        }
+        pos = regions.iter()
+            .flat_map(|r| [r.base, r.base.saturating_add(r.len)])
+            .filter(|&b| b > pos)
+            .min().unwrap_or(end).min(end);
+    }
+    true
+}
+
+#[cfg(test)]
+mod cvv_placement_tests {
+    use super::*;
+    fn region(base: usize, len: usize, protect: u32) -> Region {
+        Region { base, len, kind: 0, flags: 3, protect,
+            counts: [const { AtomicU64::new(0) }; COUNTS] }
+    }
+
+    #[test]
+    fn rejects_nested_writable_and_uncovered_ranges() {
+        let regions = [region(100, 100, 0x1004), region(140, 10, 0x2404)];
+        assert!(cvv_read_only_range(&regions, 100, 40));
+        assert!(!cvv_read_only_range(&regions, 100, 100));
+        assert!(cvv_read_only_range(&regions, 150, 50));
+        assert!(!cvv_read_only_range(&regions, 150, 51));
+        assert!(!cvv_read_only_range(&regions, usize::MAX, 1));
+        assert!(!cvv_read_only_range(&regions, 100, 0));
+        assert!(cvv_read_only_range(&[region(100, 100, 0x8404)], 100, 100));
+    }
+}
+
 /// The counters of the reservation `at` lies in, and where the next border
 /// of any reservation above `at` is.
 fn counters(regions: &[Region], at: usize) -> (&[AtomicU64; COUNTS], usize) {
