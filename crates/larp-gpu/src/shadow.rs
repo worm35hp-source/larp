@@ -1724,6 +1724,19 @@ mod placement_heat_tests {
     }
 }
 
+// Selected for RAM / selected for VRAM / actually rebuilt in RAM /
+// actually rebuilt in VRAM, each count and bytes; blocked candidates.
+static ADAPTIVE_STATS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+
+pub(crate) fn adaptive_stats() -> [u64; 9] {
+    std::array::from_fn(|i| ADAPTIVE_STATS[i].load(Ordering::Relaxed))
+}
+
+fn note_adaptive(i: usize, bytes: u64) {
+    ADAPTIVE_STATS[i].fetch_add(1, Ordering::Relaxed);
+    ADAPTIVE_STATS[i + 1].fetch_add(bytes, Ordering::Relaxed);
+}
+
 /// Each sweep has bounded scan, release count and bytes. A cold backing
 /// is retired only if the table owns the last strong Arc and last GPU
 /// resource reference, never by waiting on an active submission.
@@ -1751,7 +1764,7 @@ pub(crate) fn adapt_registered_buffers() {
             last = Some(key);
             let Some(copy) = &entry.shadow else { continue };
             if entry.taken || entry.object.as_ref().is_some_and(|o| !o.rebuildable())
-                || !copy.adaptive_kind() || Arc::strong_count(copy) != 1
+                || !copy.adaptive_kind()
                 || !crate::host::long_ago(entry.placement_changed, 10_000, 30) { continue; }
             let on_card = copy.uploaded.is_some() || copy.carded();
             let used = copy.used.load(Ordering::Relaxed);
@@ -1764,7 +1777,10 @@ pub(crate) fn adapt_registered_buffers() {
                     && size < 1 << 30 && heat & 255 >= 8
                     && !crate::host::long_ago(used, 1_000, 4)
             };
-            if eligible { candidates.push((key, copy.id, size, used, heat & 255)); }
+            if eligible {
+                if Arc::strong_count(copy) == 1 { candidates.push((key, copy.id, size, used, heat & 255)); }
+                else { ADAPTIVE_STATS[8].fetch_add(1, Ordering::Relaxed); }
+            }
         }
         *cursor = if scanned == 2048 { last } else { None };
     }
@@ -1777,11 +1793,16 @@ pub(crate) fn adapt_registered_buffers() {
         let Ok(mut map) = BUFFERS.try_write() else { return };
         for (key, id, size, _, _) in candidates {
             if retired.len() >= 16 || bytes >= budget { break; }
+            // A single large cold buffer can exceed the batch byte target;
+            // it cannot be split. Never exceed the target for promotion.
             if bytes.saturating_add(size) > budget && (!trim || !retired.is_empty()) { continue; }
             let Some(entry) = map.get_mut(&key) else { continue };
             let Some(copy) = &entry.shadow else { continue };
             if copy.id != id || Arc::strong_count(copy) != 1 || !copy.adaptive_quiet()
-                || entry.object.as_ref().is_some_and(|o| !o.rebuildable()) { continue; }
+                || entry.object.as_ref().is_some_and(|o| !o.rebuildable()) {
+                ADAPTIVE_STATS[8].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
             if trim && !crate::host::long_ago(copy.used.load(Ordering::Relaxed), 2_000, 8) { continue; }
             // try_unwrap atomically excludes racing upgrades from weak
             // descriptor memo entries and the card's weak copy registry.
@@ -1790,7 +1811,8 @@ pub(crate) fn adapt_registered_buffers() {
                 Ok(old) => old,
                 Err(old) => { entry.shadow = Some(old); continue; }
             };
-            if !old.adaptive_quiet() {
+            if !old.adaptive_quiet()
+                || (trim && !crate::host::long_ago(old.used.load(Ordering::Relaxed), 2_000, 8)) {
                 // A weak reader completed between the checks; keep the
                 // physical backing and restore the weak card registry.
                 let old = Arc::new(old);
@@ -1805,7 +1827,9 @@ pub(crate) fn adapt_registered_buffers() {
                 object.advance_generation();
             }
             entry.prefer_ram = trim;
+            entry.placement_pending = Some(trim);
             entry.placement_changed = crate::host::moment();
+            note_adaptive(if trim { 0 } else { 2 }, size);
             OPENED.fetch_add(1, Ordering::Release);
             crate::descriptor::stage::changed(key.0, entry.end);
             bytes = bytes.saturating_add(size);
@@ -3769,6 +3793,8 @@ struct Entry {
     backing: u64,
     prefer_ram: bool,
     placement_changed: u64,
+    /// A retired copy has not yet been recreated; true requests RAM.
+    placement_pending: Option<bool>,
     #[cfg(feature = "diagnostics")]
     ever_backed: bool,
     shadow: Option<Arc<Shadow>>,
@@ -4037,7 +4063,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, backing: 0, prefer_ram: false, placement_changed: crate::host::moment(), #[cfg(feature = "diagnostics")] ever_backed: false, shadow: None, taken, upload, object }) {
+        if let Some(old) = map.insert((start, resource), Entry { end, backing: 0, prefer_ram: false, placement_changed: crate::host::moment(), placement_pending: None, #[cfg(feature = "diagnostics")] ever_backed: false, shadow: None, taken, upload, object }) {
             note_entry_removed(start, &old);
             told = told.max(old.end);
         }
@@ -5225,6 +5251,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             #[cfg(feature = "diagnostics")]
             { entry.ever_backed = true; }
+            entry.placement_changed = crate::host::moment();
+            if entry.placement_pending.take().is_some() {
+                note_adaptive(if copy.carded() || copy.uploaded() { 6 } else { 4 }, copy.len.next_multiple_of(1 << 16));
+            }
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
