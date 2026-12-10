@@ -115,6 +115,7 @@ pub mod shader_replace;
 pub mod sharpen;
 mod memory;
 mod shadow;
+pub use shadow::{ask_cvv_policy, ask_cvv_window};
 mod safecopy;
 mod staging;
 #[cfg(feature = "diagnostics")]
