@@ -133,6 +133,10 @@ pub(crate) struct Shadow {
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
     uploaded_generation: u64,
+    /// A renamed taken allocation must not alias the previous GPU backing.
+    backing: u64,
+    /// No new title snapshots may be staged into a discarded allocation.
+    discarded: std::sync::atomic::AtomicBool,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2040,6 +2044,8 @@ impl Shadow {
             lines: None,
             uploaded: None,
             uploaded_generation: 0,
+            backing: 0,
+            discarded: std::sync::atomic::AtomicBool::new(false),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2081,9 +2087,9 @@ impl Shadow {
     /// console, and it is not zeroed. Another copy of 1 MiB or less is
     /// placed in a heap shared with other such copies, in a range never
     /// placed before (`crate::ownedslab`), so it is still zeroed.
-    fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
+    fn owned_copy(start: u64, len: u64, window: bool, backing: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
+        let pooled = if window || backing != 0 { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
             let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
             if buffer.is_none() {
                 crate::poolheap::refused();
@@ -2094,6 +2100,8 @@ impl Shadow {
         // committed buffer is.
         let mut slab = None;
         let pooled = pooled.or_else(|| {
+            // A renamed allocation needs its own physical backing.
+            if backing != 0 { return None; }
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
                 .owned_title_buffer(size, Some((&heap, offset)))
@@ -2113,6 +2121,7 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
+        shadow.backing = backing;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -2132,6 +2141,8 @@ impl Shadow {
         );
         Some(shadow)
     }
+
+    pub(crate) fn backing(&self) -> u64 { self.backing }
 
     /// Whether the memory is the GPU's (`crate::regions::owned`): the
     /// copy is the only holder of its bytes, in the card's memory. Not a
@@ -3471,6 +3482,7 @@ impl Shadow {
 
 struct Entry {
     end: u64,
+    backing: u64,
     shadow: Option<Arc<Shadow>>,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
     /// its copy is made in the card's memory, never from title memory.
@@ -3716,7 +3728,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
+        if let Some(old) = map.insert((start, resource), Entry { end, backing: 0, shadow: None, taken, upload, object }) {
             told = told.max(old.end);
         }
         // The buffer answers for its range from now on (and the one it
@@ -3790,6 +3802,9 @@ pub(crate) fn discard_object(object: &Arc<crate::bufobj::Object>, address: usize
             || !entry.shadow.as_ref().is_some_and(|s| s.uploaded.is_some()) {
             return;
         }
+        // Serialize against any upload that already resolved this allocation.
+        let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old) = &entry.shadow { old.discarded.store(true, Ordering::Release); }
         object.advance_generation();
         crate::descriptor::stage::changed(start, entry.end);
         entry.shadow.take()
@@ -3822,6 +3837,34 @@ pub(crate) fn object_written_generation(object: &Arc<crate::bufobj::Object>, gen
 /// next submission ([`owned_sends`]), or when the copy is made if it is not
 /// yet. Some(true) if it went up now, Some(false) if it waits for the copy,
 /// None if no taken buffer is registered there.
+/// Full discard of a taken allocation. Do not reuse the address-based
+/// pool heap placement: older command lists still hold that allocation.
+pub(crate) fn discard_taken(start: usize, len: usize, readback: Option<&crate::copyback::readbacks::Readback>) {
+    static NEXT_BACKING: AtomicU64 = AtomicU64::new(1);
+    let Some(end) = start.checked_add(len) else { return };
+    if len == 0 { return; }
+    let old = {
+        let mut map = buffers_mut();
+        let Some(entry) = map.range_mut((start as u64, 0)..=(start as u64, usize::MAX))
+            .map(|(_, e)| e).find(|e| e.taken && e.end == end as u64) else { return };
+        let Some(old) = entry.shadow.as_ref() else { return };
+        if !old.taken || old.readback.as_deref().map(|r| r as *const _) != readback.map(|r| r as *const _) {
+            return;
+        }
+        let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let next = NEXT_BACKING.fetch_add(1, Ordering::Relaxed);
+        if let Some(rb) = readback {
+            if !crate::copyback::readbacks::discard_backing(rb, entry.backing, next) { return; }
+        }
+        old.discarded.store(true, Ordering::Release);
+        entry.backing = next;
+        entry.upload = false;
+        crate::descriptor::stage::changed(start as u64, entry.end);
+        entry.shadow.take()
+    };
+    if let Some(old) = old { crate::host::retire(old); }
+}
+
 pub(crate) fn taken_written(start: u64) -> Option<bool> {
     taken_written_range(start, None)
 }
@@ -4022,6 +4065,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if shadow.discarded.load(Ordering::Acquire) { return; }
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
@@ -4059,6 +4103,7 @@ fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) {
     let mut made = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if shadow.discarded.load(Ordering::Acquire) { return; }
         match sends.staging.cut_from(len, &mut made) {
             Ok(piece) => {
                 let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
@@ -4202,7 +4247,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     for send in &sends {
         s.staging.taken(send.arena, number);
         if let (Some(rb), Some(generation)) = (&send.copy.readback, send.readback_generation) {
-            crate::copyback::readbacks::upload_drained(rb, generation);
+            crate::copyback::readbacks::upload_drained(rb, send.copy.backing, generation);
         }
     }
     sends
@@ -4626,6 +4671,7 @@ struct Seen {
     object: Option<Arc<crate::bufobj::Object>>,
     in_class: bool,
     generation: u64,
+    backing: u64,
 }
 
 impl Seen {
@@ -4636,11 +4682,13 @@ impl Seen {
             object: entry.object.clone(),
             in_class: entry.object.as_ref().is_some_and(|o| o.in_class()),
             generation: entry.object.as_ref().map_or(0, |o| o.generation()),
+            backing: entry.backing,
         }
     }
 
     fn holds(&self, entry: &Entry) -> bool {
         entry.end == self.end
+            && entry.backing == self.backing
             && entry.taken == self.taken
             && match (&entry.object, &self.object) {
                 (None, None) => true,
@@ -4742,7 +4790,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // Made with no lock held.
         let copy = match plan {
             Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, seen.generation)?),
-            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
+            Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false, seen.backing)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
                 None => Arc::new(mirrored(key.0, bytes)?),
@@ -5064,7 +5112,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // buffer and texture objects only).
     if crate::regions::owned(start as usize, len as usize) {
         crate::regions::refused(crate::regions::Refused::Window, address as usize, (end - address) as usize);
-        let shadow = Arc::new(Shadow::owned_copy(start, len, true)?);
+        let shadow = Arc::new(Shadow::owned_copy(start, len, true, 0)?);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         crate::descriptor::stage::changed(start, start + len);
