@@ -124,6 +124,13 @@ pub fn size_of(v: f64) -> (u32, u32) {
     ((n >> 16) as u32, (n & 0xFFFF) as u32)
 }
 
+/// True for resolutions wider than 16:9 (`width * 9 > height * 16` in `u64`),
+/// which activate the native ultrawide swap-chain and UI layout path.
+pub const fn is_native_ultrawide(res: (u32, u32)) -> bool {
+    let (w, h) = res;
+    w > 0 && h > 0 && (w as u64) * 9 > (h as u64) * 16
+}
+
 /// When a changed value reaches the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum When {
@@ -303,8 +310,12 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
+            c("3840x1600", size(3840, 1600)),
             c("3440x1440", size(3440, 1440)),
+            c("3840x1200", size(3840, 1200)),
+            c("3840x1080", size(3840, 1080)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
             c("1280x720", size(1280, 720)),
@@ -719,6 +730,55 @@ mod renamed_tests {
             let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
             assert_eq!(s.title_only_choice(4.0), None, "{key}");
             assert_eq!(s.title_only_choice(5.0), None, "{key}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod ultrawide_tests {
+    use super::{SETTINGS, Target, is_native_ultrawide, size_of};
+
+    #[test]
+    fn native_ultrawide_detects_aspect_wider_than_16_9() {
+        for standard in [
+            (0, 1080),
+            (3840, 0),
+            (1280, 720),
+            (1664, 936),
+            (1920, 1080),
+            (1920, 1200),
+            (2560, 1440),
+            (3840, 2160),
+            (u32::MAX, u32::MAX),
+        ] {
+            assert!(!is_native_ultrawide(standard), "{standard:?} should not be native ultrawide");
+        }
+        for uw in [
+            (2560, 1080),
+            (3440, 1440),
+            (3840, 1080),
+            (3840, 1200),
+            (3840, 1600),
+            (5120, 1440),
+        ] {
+            assert!(is_native_ultrawide(uw), "{uw:?} should be native ultrawide");
+        }
+    }
+
+    #[test]
+    fn shipped_resolution_presets_stay_at_or_below_4k_pixels() {
+        let setting = SETTINGS
+            .iter()
+            .find(|s| matches!(s.target, Target::OutputSize { .. }))
+            .expect("resolution setting exists");
+        for choice in setting.choices {
+            let (w, h) = size_of(choice.value);
+            assert_eq!(format!("{w}x{h}"), choice.text);
+            assert!(
+                u64::from(w) * u64::from(h) <= 3840 * 2160,
+                "{} exceeds the 4K pixel budget",
+                choice.text
+            );
         }
     }
 }

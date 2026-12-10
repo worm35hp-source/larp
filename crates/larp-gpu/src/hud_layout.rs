@@ -132,6 +132,11 @@ mod tests {
         assert_eq!(virtual_size((3440, 1440), true, 1.0), Some((5160, 2160)));
         assert_eq!(virtual_size((3440, 1440), true, 0.75), Some((6880, 2880)));
         assert_eq!(virtual_size((5120, 1440), true, 1.0), Some((7680, 2160)));
+        assert_eq!(virtual_size((2560, 1080), true, 1.0), Some((5120, 2160)));
+        assert_eq!(virtual_size((3840, 1080), true, 1.0), Some((7680, 2160)));
+        assert_eq!(virtual_size((3840, 1200), true, 1.0), Some((6912, 2160)));
+        assert_eq!(virtual_size((3840, 1600), true, 1.0), Some((5184, 2160)));
+        assert_eq!(virtual_size((3840, 1080), true, 0.5), Some((15360, 4320)));
         assert_eq!(virtual_size((2560, 1440), true, 1.0), Some((3840, 2160)));
         assert_eq!(virtual_size((0, 1440), true, 1.0), None);
         assert_eq!(virtual_size((3440, 1440), true, f32::NAN), None);

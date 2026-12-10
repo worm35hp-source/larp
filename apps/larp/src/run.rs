@@ -219,7 +219,7 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        if larp_game::settings::is_native_ultrawide(res) {
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
@@ -1147,5 +1147,37 @@ mod quiet_title_watchdog_tests {
             worker: Some(worker),
         });
         assert!(finished.load(Ordering::Acquire));
+    }
+}
+
+#[cfg(test)]
+mod native_ultrawide_tests {
+    use larp_game::settings::{SETTINGS, When, is_native_ultrawide, size_of};
+
+    #[test]
+    fn native_ultrawide_modes_are_explicit_startup_choices() {
+        let setting = SETTINGS
+            .iter()
+            .find(|s| s.env == Some("LARP_RESOLUTION"))
+            .expect("resolution setting exists");
+        assert!(matches!(setting.when, When::Start(_)));
+        for (label, expected) in [
+            ("2560x1080", (2560, 1080)),
+            ("3440x1440", (3440, 1440)),
+            ("3840x1080", (3840, 1080)),
+            ("3840x1200", (3840, 1200)),
+            ("3840x1600", (3840, 1600)),
+            ("5120x1440", (5120, 1440)),
+        ] {
+            let choice = setting.choices.iter().find(|c| c.text == label);
+            assert_eq!(choice.map(|c| size_of(c.value)), Some(expected), "{label}");
+            assert!(is_native_ultrawide(expected), "{label}");
+        }
+        for standard in [(1280, 720), (1664, 936), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            assert!(!is_native_ultrawide(standard), "{standard:?}");
+        }
+        for held in ["5120x2160", "7680x2160", "2560x800"] {
+            assert!(setting.choices.iter().all(|c| c.text != held), "{held} should not be listed");
+        }
     }
 }

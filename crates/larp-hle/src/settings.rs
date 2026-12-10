@@ -1302,6 +1302,12 @@ mod tests {
         assert_eq!(parsed_dims("720p"), Some((1280, 720)));
         assert_eq!(parsed_dims("4k"), Some((3840, 2160)));
         assert_eq!(parsed_dims("2160p"), Some((3840, 2160)));
+        assert_eq!(parsed_dims("2560x1080"), Some((2560, 1080)));
+        assert_eq!(parsed_dims("3840x1080"), Some((3840, 1080)));
+        assert_eq!(parsed_dims("3840x1200"), Some((3840, 1200)));
+        assert_eq!(parsed_dims("3840x1600"), Some((3840, 1600)));
+        assert_eq!(parse(res, "5120x2160"), None);
+        assert_eq!(parse(res, "7680x2160"), None);
         assert_eq!(parse(res, "default"), Some(None));
         assert_eq!(parse(res, "800x600"), None);
     }
