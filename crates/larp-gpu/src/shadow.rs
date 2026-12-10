@@ -3789,6 +3789,10 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
 /// yet. Some(true) if it went up now, Some(false) if it waits for the copy,
 /// None if no taken buffer is registered there.
 pub(crate) fn taken_written(start: u64) -> Option<bool> {
+    taken_written_range(start, None)
+}
+
+pub(crate) fn taken_written_range(start: u64, range: Option<(usize, usize)>) -> Option<bool> {
     // Its copy made, as at most closes: found with the table left as it is.
     let made = buffers()
         .range((start, 0)..=(start, usize::MAX))
@@ -3796,7 +3800,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.taken));
     if let Some(shadow) = made {
-        owned_upload(&shadow, Upload::Written);
+        if let Some((address, size)) = range { owned_upload_range(&shadow, address, size); } else { owned_upload(&shadow, Upload::Written); }
         return Some(true);
     }
     let shadow = {
@@ -3810,7 +3814,7 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
             }
         }
     };
-    owned_upload(&shadow, Upload::Written);
+    if let Some((address, size)) = range { owned_upload_range(&shadow, address, size); } else { owned_upload(&shadow, Upload::Written); }
     Some(true)
 }
 
@@ -3878,6 +3882,7 @@ pub(crate) enum Upload {
 /// from `offset` in `upload` to the start of `copy` ahead of the
 /// submission's lists.
 pub(crate) struct OwnedSend {
+    pub(crate) at: u64,
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
     pub(crate) offset: u64,
@@ -3996,6 +4001,49 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     }
 }
 
+/// Queue a bounded CPU write without replacing unrelated GPU bytes.
+fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) {
+    let Some(at) = (address as u64).checked_sub(shadow.start) else {
+        owned_upload(shadow, Upload::Written);
+        return;
+    };
+    let len = size as u64;
+    if len == 0 || at.checked_add(len).is_none_or(|end| end > shadow.len)
+        || shadow.readback.is_some() || shadow.uploaded.is_some()
+    {
+        owned_upload(shadow, Upload::Written);
+        return;
+    }
+    let mut made = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        match sends.staging.cut_from(len, &mut made) {
+            Ok(piece) => {
+                let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+                let into = unsafe { std::slice::from_raw_parts_mut(data, size) };
+                if !crate::host::read_title(address as *const u8, into) {
+                    into.fill(0);
+                }
+                OWNED_UPLOADS[2].fetch_add(1, Ordering::Relaxed);
+                OWNED_UPLOADS[3].fetch_add(len, Ordering::Relaxed);
+                sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at, len, arena });
+                OWNED_WAITING.store(true, Ordering::Release);
+                drop(sends);
+                drop(made);
+                return;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => { no_upload(shadow); return; }
+                }
+            }
+        }
+    }
+}
+
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
 /// did not go up (counted; said once).
 fn no_upload(shadow: &Shadow) {
@@ -4069,7 +4117,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at: 0, len, arena });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
