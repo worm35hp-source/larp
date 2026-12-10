@@ -81,6 +81,12 @@ impl UploadOrder {
         *self.copies.entry(self.drained).or_default() += 1;
         self.drained
     }
+    fn rebind_copy(&mut self, old: u64) -> u64 {
+        if old == self.drained { return old; }
+        let new = self.begin_copy();
+        self.end_copy(old);
+        new
+    }
     fn end_copy(&mut self, generation: u64) {
         if let Some(n) = self.copies.get_mut(&generation) {
             *n -= 1;
@@ -486,6 +492,22 @@ mod write_range_tests {
     }
 
     #[test]
+    fn recording_before_upload_drain_binds_to_execution_generation() {
+        let mut order = UploadOrder::default();
+        let old_flight = order.begin_copy();
+        let recorded = order.begin_copy();
+        let staged = order.stage(10, 30);
+        order.drain(staged);
+        let executing = order.rebind_copy(recorded);
+        assert_eq!(&*order.landing_ranges(executing, &[(0, 40)]), &[(0, 40)]);
+        assert_eq!(&*order.landing_ranges(old_flight, &[(0, 40)]), &[(0, 10), (30, 40)]);
+        order.stage(30, 40);
+        assert_eq!(&*order.landing_ranges(executing, &[(0, 40)]), &[(0, 30)]);
+        order.end_copy(old_flight);
+        order.end_copy(executing);
+    }
+
+    #[test]
     fn discard_requires_a_single_full_lock() {
         let mut order = UploadOrder::default();
         order.open.insert((0, 40), 2);
@@ -556,6 +578,7 @@ impl Copy {
 /// A copy recorded behind a submission, landed once it has run.
 pub(crate) struct Back {
     copy: Copy,
+    submission: u64,
     /// The frame it was sent in.
     frame: u64,
 }
@@ -660,7 +683,7 @@ pub(super) fn not_recorded(copies: &[Copy]) {
 
 /// `copies` are recorded behind the submission `last` ends, sent in
 /// `frame`: they land with it ([`land`]).
-pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
+pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64, submission: u64) {
     if copies.is_empty() {
         return;
     }
@@ -679,9 +702,22 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
             c.rb.sent.fetch_add(1, Relaxed);
             c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
         }
-        backs.push(Back { copy: c, frame });
+        backs.push(Back { copy: c, frame, submission });
     }
     last.defer_readback_backs(backs);
+}
+
+/// Copy commands are recorded before the submission drains its CPU
+/// uploads. Bind their generation after that drain, before execution.
+pub(crate) fn bind_submission(backs: &mut [Back], submission: u64) {
+    for back in backs.iter_mut().filter(|b| b.submission == submission) {
+        let c = &mut back.copy;
+        let Some(old) = c.generation else { continue };
+        let mut order = c.rb.order.lock().unwrap_or_else(|e| e.into_inner());
+        if order.backing == c.shadow.backing() {
+            c.generation = Some(order.rebind_copy(old));
+        }
+    }
 }
 
 /// The hash of the object's title memory now; `None` if not readable.
