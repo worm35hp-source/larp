@@ -223,6 +223,26 @@ impl Object {
             return;
         }
         add(LEFT + why as usize - 1, 1);
+        #[cfg(feature = "diagnostics")]
+        {
+            // Correlate actual violations of the uploaded policy with the
+            // original allocator fields. Count only the first departure.
+            static EVENTS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+            static BYTES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+            let cpu_kind = usize::from(self.mem_flags & 3);
+            let gpu_kind = usize::from((self.mem_flags >> 3) & 3);
+            let reason = why as usize - 1;
+            let index = (gpu_kind * 4 + cpu_kind) * 4 + reason;
+            if index < EVENTS.len() && reason < 4 {
+                let bytes = BYTES[index].fetch_add(self.len as u64, Relaxed).wrapping_add(self.len as u64);
+                let count = EVENTS[index].fetch_add(1, Relaxed).wrapping_add(1);
+                if count.is_power_of_two() {
+                    tracing::debug!(cpu_kind, gpu_kind, reason, bind = self.bind,
+                        count, bytes, "RAGE allocation policy departure");
+                }
+            }
+        }
+
         crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
         #[cfg(feature = "diagnostics")]
         {
