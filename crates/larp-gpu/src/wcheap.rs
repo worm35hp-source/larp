@@ -348,6 +348,28 @@ pub fn create_ended(ok: bool) {
     // release takes its entry out.
     OBJECT.with(|o| o.borrow_mut().take());
     let Some(c) = CREATING.with(Cell::take) else { return };
+    // Observe successful API registrations, including taken and mirrored
+    // resources which never reach bufobj::decide.
+    #[cfg(feature = "diagnostics")]
+    if ok {
+        if let Some((_, len, taken)) = c.registered {
+            use std::sync::atomic::AtomicU64;
+            static COUNTS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+            static BYTES: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+            let cpu_kind = usize::from(c.mem_flags & 3);
+            let gpu_kind = usize::from((c.mem_flags >> 3) & 3);
+            let index = (gpu_kind * 4 + cpu_kind) * 2 + usize::from(taken);
+            let bytes = BYTES[index].fetch_add(len as u64, Relaxed).wrapping_add(len as u64);
+            let count = COUNTS[index].fetch_add(1, Relaxed).wrapping_add(1);
+            if count.is_power_of_two() {
+                tracing::debug!(cpu_kind, gpu_kind, taken, bind = c.bind,
+                    mem_flags = c.mem_flags, allocates = c.allocates,
+                    initial_data = c.initial_data, ring = c.ring,
+                    readback = c.readback, count, bytes,
+                    "RAGE successful API resource registration");
+            }
+        }
+    }
     if ok && let Some(Err(why)) = c.decided {
         crate::bufobj::left_out(why);
     }
