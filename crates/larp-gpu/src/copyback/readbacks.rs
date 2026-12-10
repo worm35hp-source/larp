@@ -158,8 +158,8 @@ pub(crate) struct Readback {
     copy: Mutex<Weak<Shadow>>,
     /// Read-back buffers with the submission that last used each.
     buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
-    /// The frames the copies in the air were sent in, oldest first.
-    in_air: Mutex<VecDeque<u64>>,
+    /// Submission and frame of each copy in the air, oldest first.
+    in_air: Mutex<VecDeque<(u64, u64)>>,
     /// The frame the last landed copy was sent in, plus one (0: none).
     landed_sent: AtomicU64,
     /// Copies sent (not the check's compares).
@@ -755,7 +755,7 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64, submissio
             add(COPIES, 1);
             add(COPY_BYTES, c.bytes());
             c.rb.sent.fetch_add(1, Relaxed);
-            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
+            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back((submission, frame));
         }
         backs.push(Back { copy: c, frame, submission });
     }
@@ -800,7 +800,12 @@ pub(crate) fn land(backs: Vec<Back>) {
             verify(c, v);
             continue;
         }
-        rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        {
+            let mut in_air = rb.in_air.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(i) = in_air.iter().position(|&(submission, _)| submission == back.submission) {
+                in_air.remove(i);
+            }
+        }
         let waited = frame.saturating_sub(back.frame);
         add(LATENCY_FRAMES, waited);
         EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
@@ -855,7 +860,7 @@ pub(crate) fn land(backs: Vec<Back>) {
         // with bytes that actually landed.
         rb.finish_land(full_hash);
         drop(baseline);
-        rb.landed_sent.store(back.frame + 1, Relaxed);
+        rb.landed_sent.fetch_max(back.frame.saturating_add(1), Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);
@@ -930,7 +935,7 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
         });
         return;
     }
-    let in_air = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().copied();
+    let in_air = rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).front().map(|&(_, frame)| frame);
     let landed = rb.landed_sent.load(Relaxed);
     let frame = crate::frame::current();
     let found = match (landed, in_air) {

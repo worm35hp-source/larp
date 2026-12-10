@@ -1682,10 +1682,33 @@ pub(crate) fn let_go_idle() {
                     && Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
+                    && s.loose_quiet()
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let mut gone = Vec::new();
+        for key in idle {
+            let Some(copy) = map.remove(&key) else { continue };
+            let old = match Arc::try_unwrap(copy) {
+                Ok(old) => old,
+                Err(copy) => { map.insert(key, copy); continue; }
+            };
+            let limit_ms = if old.mapped || old.carded() { vram_idle_ms } else { idle_ms };
+            let quiet = old.loose_quiet()
+                && crate::host::long_ago(old.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                && crate::host::references(&old.buffer) == 1;
+            let old = Arc::new(old);
+            if quiet {
+                gone.push(old);
+            } else {
+                if old.carded() {
+                    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&old));
+                }
+                crate::descriptor::stage::changed(old.start, old.start + old.len);
+                map.insert(key, old);
+            }
+        }
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -2081,6 +2104,14 @@ impl Shadow {
             !on_card && self.placement_heat.load(Ordering::Relaxed) & 255 >= 8
                 && !crate::host::long_ago(used, 1_000, 4)
         }
+    }
+
+    /// Do not retire a loose window with unmerged writes or dirty uploads.
+    fn loose_quiet(&self) -> bool {
+        !self.owned
+            && self.pending.try_lock().is_ok_and(|p| p.is_empty())
+            && self.flights.try_lock().is_ok_and(|f| f.0.is_empty())
+            && self.card().is_none_or(|c| c.dirty.try_lock().is_ok_and(|d| d.is_empty()))
     }
 
     fn adaptive_quiet(&self) -> bool {
@@ -5210,8 +5241,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
             Plan::Ram => Arc::new(mirrored_with_card(key.0, bytes, false)?),
         };
-        // Whether no upload memory could be made for its first upload: it
-        // is stored without one.
+        // Whether no upload memory could be made for its first upload.
+        // Never publish a backing that still requires initialization.
         let mut no_memory = false;
         // Stored under the write lock, the entry found again.
         loop {
@@ -5270,6 +5301,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 lost(copy);
                 continue 'ask;
             }
+            // Keep the initialization flag for a later lookup rather
+            // than exposing an uninitialized GPU-owned backing.
+            if first && no_memory {
+                drop(map);
+                no_upload(&copy);
+                lost(copy);
+                return None;
+            }
             if let Some(object) = &entry.object {
                 object.first_use();
             }
@@ -5291,10 +5330,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             entry.shadow = Some(copy.clone());
             drop(map);
-            match sends {
-                Some((sends, piece)) => owned_upload_held(sends, piece, &copy, Upload::First),
-                None if first => no_upload(&copy),
-                None => {}
+            if let Some((sends, piece)) = sends {
+                owned_upload_held(sends, piece, &copy, Upload::First);
             }
             if copy.card.is_some() {
                 CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));

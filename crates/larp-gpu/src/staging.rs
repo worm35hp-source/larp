@@ -229,13 +229,23 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
-        if !self.own {
+        // Under RAM pressure an arena can fail even when the requested
+        // small transfer would fit. Dedicated buffers bypass arena reuse.
+        let (buffer, data, own, bytes) = match host.upload_buffer(crate::hostmem::Pool::Upload, bytes) {
+            Some((buffer, data)) => (buffer, data, self.own, bytes),
+            None if !self.own => {
+                let bytes = self.len.max(1);
+                let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes)?;
+                (buffer, data, true, bytes)
+            }
+            None => return None,
+        };
+        if !own {
             let name = self.name;
             crate::host::name(&buffer, || name.into());
         }
-        (self.made)(!self.own, bytes);
-        Some(Made { buffer, data, own: self.own, len: bytes })
+        (self.made)(!own, bytes);
+        Some(Made { buffer, data, own, len: bytes })
     }
 }
 
