@@ -98,8 +98,12 @@ impl Heap {
         self.host
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
+                // The OnceLock publishes success or failure permanently.
+                // Move out the startup queue so its backing allocation is
+                // released in either case, instead of keeping it for the run.
+                let queued = std::mem::take(&mut *pending);
                 let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
-                for i in pending.drain(..) {
+                for i in queued {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
                 Some(h)
@@ -159,10 +163,13 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
 
-/// Changes [`SHADER_HEAPS`] by `f` and publishes it.
-fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
+/// Changes [`SHADER_HEAPS`] by `f` and publishes only a changed list.
+/// Old snapshots are still retained for lock-free readers.
+fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>) -> bool) {
     let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-    f(&mut heaps);
+    if !f(&mut heaps) {
+        return;
+    }
     let read = Box::leak(Box::new(heaps.clone()));
     SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
 }
@@ -324,7 +331,11 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
+        shader_heaps_change(|heaps| {
+            let before = heaps.len();
+            heaps.retain(|&(_, _, h)| h != at);
+            heaps.len() != before
+        });
         // Both caches are keyed by the HostHeap's address, which a later
         // Box<Heap> may reuse. Drop them before this heap's fields go.
         if let Some(Some(host)) = self.host.get() {
@@ -1922,7 +1933,10 @@ pub(crate) extern "system" fn create_heap(
     });
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
+        shader_heaps_change(|heaps| {
+            heaps.push((start, start + size, at));
+            true
+        });
     }
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }
