@@ -1025,16 +1025,23 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
-    match rb.compare_seqlocked(|| title_hash(rb)) {
-        Compared::NotJudged => {
-            add(CLOSE_NOT_JUDGED, 1);
-            return;
+    // A landing cannot change the comparison reference between detecting
+    // a CPU write and protecting its range. Do not retain order over staging.
+    let range = (0, rb.len);
+    {
+        let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+        match rb.compare_seqlocked(|| title_hash(rb)) {
+            Compared::NotJudged => {
+                add(CLOSE_NOT_JUDGED, 1);
+                return;
+            }
+            Compared::Equal(_, _) => {
+                add(CLOSE_UNCHANGED, 1);
+                return;
+            }
+            Compared::Different { .. } => {}
         }
-        Compared::Equal(_, _) => {
-            add(CLOSE_UNCHANGED, 1);
-            return;
-        }
-        Compared::Different { .. } => {}
+        *order.open.entry(range).or_default() += 1;
     }
     add(CPU_WRITES, 1);
     add(CPU_WRITE_BYTES, rb.len as u64);
@@ -1046,6 +1053,8 @@ pub(crate) fn closing(rb: &Readback) {
     if !crate::shadow::readback_written(rb) {
         add(CPU_WRITES_NO_COPY, 1);
     }
+    let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    close_window(&mut order, range);
 }
 
 fn lock_range(rb: &Readback, address: usize, size: usize) -> Option<(usize, usize)> {
