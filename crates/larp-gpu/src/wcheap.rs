@@ -239,11 +239,18 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
             return Registered::Taken(true);
         }
     }
+    // Experimental extension of the existing ownership policy to coherent
+    // allocations. Opt-in until CPU access and release paths are validated.
+    static COHERENT_TAKEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let coherent_taken = || {
+        *COHERENT_TAKEN.get_or_init(|| std::env::var("LARP_COHERENT_TAKEN").is_ok_and(|v| v == "1"))
+            && crate::regions::in_coherent(start, len)
+    };
     let candidate = c.allocates
         && take_bind(class_bind(&c))
         && c.mem_flags & 3 <= 1
         && c.mem_flags & 0x1F80 != 0x980
-        && crate::regions::in_wc_heap(start, len);
+        && (crate::regions::in_wc_heap(start, len) || coherent_taken());
     let left = if !candidate {
         None
     } else if c.ring && !c.taken_ring {
