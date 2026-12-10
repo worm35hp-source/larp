@@ -325,7 +325,7 @@
         "setting.cvv_policy.label": "CVV Policy",
         "setting.cvv_policy.about": "Legacy: original placement; classified: resource-aware placement; classified_relay: classification plus GPU compare/readback. Experimental; restart required.",
         "setting.cvv_window_mib.label": "CVV Window (MiB)",
-        "setting.cvv_window_mib.about": "Budget for loose mapped VRAM windows only. Zero uses shared RAM for these windows; default 4096 MiB. Restart required.",
+        "setting.cvv_window_mib.about": "Cap for CPU-mapped loose VRAM windows only. Zero disables mapped windows, but Classified Relay may still allocate ordinary GPU VRAM. Default 4096 MiB. Restart required.",
         "setting.object_detail_distance.about": "Distance scale of object detail.",
         "setting.object_detail_distance.label": "Object detail distance",
         "setting.particle_quality.about": "Quality of particles.",

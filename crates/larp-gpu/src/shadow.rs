@@ -308,17 +308,17 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
-        return None;
-    }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+    // (`crate::cardmem::reserve_placement`), and [`CARD_MOST`] at most.
+    if !reserve_pool(&CARD_BYTES[0], size, most) { return None; }
+    let Some(reservation) = crate::cardmem::reserve_placement(size) else {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
-    }
+    };
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    } else {
+        reservation.commit();
     }
     buffer
 }
@@ -347,14 +347,14 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
 static ASKED_CVV_POLICY: AtomicU8 = AtomicU8::new(0);
-static ASKED_CVV_WINDOW: AtomicU64 = AtomicU64::new(4096);
+static ASKED_CVV_WINDOW: AtomicU64 = AtomicU64::new(WINDOW_MAPPED_MOST >> 20);
 
 pub fn ask_cvv_policy(policy: u8) {
     ASKED_CVV_POLICY.store(policy.min(2), Ordering::Relaxed);
 }
 
 pub fn ask_cvv_window(mib: u64) {
-    ASKED_CVV_WINDOW.store(mib.min(4096), Ordering::Relaxed);
+    ASKED_CVV_WINDOW.store(mib.min(WINDOW_MAPPED_MOST >> 20), Ordering::Relaxed);
 }
 
 /// Experimental cap for loose CPU-visible VRAM windows only.
@@ -365,8 +365,8 @@ fn window_mapped_limit() -> u64 {
     *LIMIT.get_or_init(|| {
         let mib = std::env::var("LARP_CVV_WINDOW_MIB")
             .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v <= 4096)
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v <= WINDOW_MAPPED_MOST >> 20)
             .unwrap_or_else(|| ASKED_CVV_WINDOW.load(Ordering::Relaxed));
         tracing::info!(mib, "loose CVV window budget");
         mib << 20
@@ -436,21 +436,47 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let limit = window_mapped_limit();
-    let room = size <= limit && crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > limit {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        }
+    if !reserve_pool(&MAPPED[0], size, limit) {
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
+    let Some(reservation) = crate::cardmem::reserve_placement(size) else {
+        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     let made = host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true);
     if made.is_none() {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
     } else {
+        reservation.commit();
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
     made
+}
+
+/// Pool caps must be reserved atomically, before asking for the global
+/// budget. A rejected local allocation cannot consume global capacity.
+fn reserve_pool(counter: &AtomicU64, size: u64, limit: u64) -> bool {
+    size != 0 && counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+        used.checked_add(size).filter(|&next| next <= limit)
+    }).is_ok()
+}
+
+#[cfg(test)]
+mod cvv_budget_tests {
+    use super::*;
+    #[test]
+    fn pool_limit_does_not_change_on_rejection() {
+        let n = AtomicU64::new(0);
+        assert!(!reserve_pool(&n, 1, 0));
+        assert!(reserve_pool(&n, 4, 8));
+        assert!(!reserve_pool(&n, 5, 8));
+        assert_eq!(n.load(Ordering::Relaxed), 4);
+        assert!(reserve_pool(&n, 4, 8));
+        assert!(!reserve_pool(&n, 1, 8));
+        assert_eq!(n.load(Ordering::Relaxed), 8);
+    }
 }
 
 /// The copies in the card's memory whose CPU side changed since they were
@@ -1691,7 +1717,32 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let mut gone = Vec::new();
+        for key in idle {
+            let Some(copy) = map.remove(&key) else { continue };
+            // Relay windows add Weak references in CARDED. A strong-count
+            // observation alone cannot exclude a concurrent weak upgrade.
+            let old = match Arc::try_unwrap(copy) {
+                Ok(old) => old,
+                Err(copy) => { map.insert(key, copy); continue; }
+            };
+            let limit_ms = if old.mapped || old.card.is_some() { vram_idle_ms } else { idle_ms };
+            let quiet = crate::host::long_ago(old.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+                && crate::host::references(&old.buffer) == 1
+                && old.pending.try_lock().is_ok_and(|p| p.is_empty())
+                && old.flights.try_lock().is_ok_and(|f| f.0.is_empty());
+            let old = Arc::new(old);
+            if quiet {
+                gone.push(old);
+            } else {
+                // try_unwrap invalidated the old weak registry entries.
+                if old.card.is_some() {
+                    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&old));
+                }
+                map.insert(key, old);
+            }
+        }
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -1748,12 +1799,20 @@ pub(crate) fn memory_line() {
     if now < next || NEXT.compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed).is_err() {
         return;
     }
-    let windows = {
+    let (windows, placements) = {
         let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        windows_held(loose.values().map(|s| {
+        let mut placements = [0u64; 3];
+        for s in loose.values().filter(|s| !s.owned) {
+            let i = if s.mapped { 0 } else if s.card.is_some() { 1 } else { 2 };
+            placements[i] = placements[i].saturating_add(s.len);
+        }
+        let windows = windows_held(loose.values().map(|s| {
             (Arc::as_ptr(s) as usize, s.len, Arc::strong_count(s), crate::host::references(&s.buffer))
-        }))
+        }));
+        (windows, placements)
     };
+    tracing::info!("  loose placement: mapped CVV {} MiB, relay VRAM + RAM mirror {} MiB each, RAM-only {} MiB",
+        placements[0] >> 20, placements[1] >> 20, placements[2] >> 20);
     let kept: u64 = POOL.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|v| v.capacity() as u64).sum();
     let numbered = crate::memory::held();
     let (started, finished) = crate::host::submissions();

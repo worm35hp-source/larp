@@ -322,7 +322,7 @@
     "setting.cvv_policy.label": "Политика CVV",
     "setting.cvv_policy.about": "legacy — исходное распределение; classified — по атрибутам ресурсов; classified_relay — классификация и GPU-сравнение/чтение. Экспериментально, нужен перезапуск.",
     "setting.cvv_window_mib.label": "Окно CVV (МиБ)",
-    "setting.cvv_window_mib.about": "Бюджет только отдельных отображаемых окон VRAM. 0 — системная память для этих окон; по умолчанию 4096 МиБ. Нужен перезапуск.",
+    "setting.cvv_window_mib.about": "Лимит только окон VRAM, отображаемых для CPU. 0 отключает их, но Classified Relay может выделять обычную VRAM. По умолчанию 4096 МиБ. Нужен перезапуск.",
     "setting.object_detail_distance.about": "Масштаб дальности детализации объектов.",
     "setting.object_detail_distance.label": "Дальность объектов",
     "setting.particle_quality.about": "Качество частиц (дым, искры, брызги).",

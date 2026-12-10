@@ -1337,6 +1337,15 @@ fn cvv_read_only_range(regions: &[Region], at: usize, len: usize) -> bool {
         if r.flags & 2 == 0 || !matches!(r.protect & 0x1_f800, 0x1000 | 0x8000) {
             return false;
         }
+        // The smallest region overrides a containing reservation. For
+        // equal-size or crossing labels there is no unique nested owner;
+        // fail conservatively rather than depending on insertion order.
+        let r_end = r.base.saturating_add(r.len);
+        if regions.iter().any(|other| other.base <= pos && pos - other.base < other.len
+            && (other.base > r.base || other.base.saturating_add(other.len) < r_end
+                || (other.len == r.len && (other.flags != r.flags || other.protect != r.protect)))) {
+            return false;
+        }
         pos = regions.iter()
             .flat_map(|r| [r.base, r.base.saturating_add(r.len)])
             .filter(|&b| b > pos)
@@ -1363,6 +1372,17 @@ mod cvv_placement_tests {
         assert!(!cvv_read_only_range(&regions, usize::MAX, 1));
         assert!(!cvv_read_only_range(&regions, 100, 0));
         assert!(cvv_read_only_range(&[region(100, 100, 0x8404)], 100, 100));
+    }
+
+    #[test]
+    fn ambiguous_labels_are_not_cvv_candidates() {
+        let a = [region(100, 100, 0x1004), region(150, 100, 0x2404)];
+        assert!(!cvv_read_only_range(&a, 150, 20));
+        let b = [region(150, 100, 0x2404), region(100, 100, 0x1004)];
+        assert!(!cvv_read_only_range(&b, 150, 20));
+        let nested = [region(100, 200, 0x2404), region(150, 50, 0x1004)];
+        assert!(cvv_read_only_range(&nested, 150, 50));
+        assert!(!cvv_read_only_range(&nested, 140, 60));
     }
 }
 

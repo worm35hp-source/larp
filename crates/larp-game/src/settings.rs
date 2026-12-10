@@ -488,7 +488,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "cvv_window_mib",
         page: Page::Picture,
         label: "CVV Window (MiB)",
-        about: "Budget for loose mapped VRAM windows only. Zero uses shared RAM for these windows; default 4096 MiB. Restart required.",
+        about: "Cap for CPU-mapped loose VRAM windows only. Zero disables mapped windows, but Classified Relay may still allocate ordinary GPU VRAM. Default 4096 MiB. Restart required.",
         target: Target::CvvWindow,
         choices: &[c("0", 0.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("1536", 1536.0), c("2048", 2048.0), c("3072", 3072.0), c("4096", 4096.0)],
         when: When::Start("CVV window budget is selected at startup"),
