@@ -126,6 +126,9 @@ pub(crate) enum Leave {
 }
 
 const LEAVES: usize = 5;
+static DEPARTURES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_departures() -> bool { DEPARTURES.load(Acquire) }
 
 #[cfg(feature = "diagnostics")]
 const LEAVE_WORDS: [&str; LEAVES] = [
@@ -247,6 +250,7 @@ impl Object {
         if self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_err() {
             return;
         }
+        DEPARTURES.store(true, Release);
         add(LEFT + why as usize - 1, 1);
         #[cfg(feature = "diagnostics")]
         {
