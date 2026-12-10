@@ -4991,13 +4991,16 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     // Placement only: retain all refresh, snapshot and copy-back paths.
     // Read-only classification is opt-in until tested on real workloads.
-    static CLASSIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let classified = *CLASSIFIED.get_or_init(|| {
-        let enabled = std::env::var("LARP_CVV_POLICY").ok().as_deref() == Some("classified");
-        tracing::info!(enabled, "classified loose CVV placement");
-        enabled
+    static POLICY: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
+    let (classified, relay) = *POLICY.get_or_init(|| {
+        let policy = std::env::var("LARP_CVV_POLICY").unwrap_or_default();
+        let relay = policy == "classified_relay";
+        let classified = relay || policy == "classified";
+        tracing::info!(classified, relay, "loose CVV placement policy");
+        (classified, relay)
     });
-    let mapped = if !classified || crate::regions::cvv_read_only_window(start as usize, len as usize) {
+    let read_only = classified && crate::regions::cvv_read_only_window(start as usize, len as usize);
+    let mapped = if !classified || read_only {
         window_mapped_for(len)
     } else {
         None
@@ -5006,6 +5009,26 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let (buffer, data) = match mapped {
         Some(made) => made,
         None => host()?.shared_buffer(crate::hostmem::Pool::Copies, len)?,
+    };
+    // Experimental: use the existing GPU compare/readback path for windows
+    // excluded from CVV. The CPU side remains ordinary shared RAM.
+    // The existing card budget and allocation fallback still apply.
+    let (buffer, card) = if relay && !read_only && !is_mapped {
+        match card_for(len) {
+            Some(on_card) => {
+                let card = Card {
+                    staging: buffer,
+                    before: Mutex::default(),
+                    dirty: Mutex::default(),
+                    sent: Mutex::default(),
+                    size: len,
+                };
+                (on_card, Some(card))
+            }
+            None => (buffer, None),
+        }
+    } else {
+        (buffer, None)
     };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // SAFETY: a live buffer.
@@ -5022,7 +5045,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.mapped = is_mapped;
+    shadow.card = card;
     let shadow = Arc::new(shadow);
+    if shadow.card.is_some() {
+        CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
+    }
     note(&shadow);
     map.insert((start, len), shadow.clone());
     crate::descriptor::stage::changed(start, start + len);
