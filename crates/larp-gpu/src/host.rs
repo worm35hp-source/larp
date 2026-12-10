@@ -14461,7 +14461,7 @@ impl Host {
         ) {
             let mut data = std::ptr::null_mut();
             // SAFETY: a live upload buffer, mapped whole.
-            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() && !data.is_null() {
                 note_buffer("upload", &buffer, size);
                 return Some((buffer, data.cast()));
             }
@@ -14503,6 +14503,10 @@ impl Host {
                 })
         };
         match made {
+            Ok(()) if data.is_null() => {
+                tracing::warn!(size, "host buffers: Map returned a null pointer (upload)");
+                None
+            }
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
@@ -18021,6 +18025,10 @@ impl Host {
                 })
         };
         match made {
+            Ok(()) if data.is_null() => {
+                tracing::warn!(size, "host buffers: Map returned a null pointer (shared)");
+                None
+            }
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &heap, b);
@@ -18162,6 +18170,10 @@ impl Host {
             })
         };
         match made {
+            Ok(()) if data.is_null() => {
+                tracing::warn!(size, "host buffers: Map returned a null pointer (mapped in the card's memory)");
+                None
+            }
             Ok(()) => Some((
                 buffer.inspect(|b| {
                     crate::hostmem::committed(pool, &reported_heap, b);

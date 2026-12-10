@@ -107,7 +107,10 @@ impl Staging {
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
         let (name, made) = (self.name, self.made);
         let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
+        // A large transfer normally gets its own buffer, but it can use
+        // existing space without allocating another resource. Do not make
+        // a new arena for transfers over ARENA_PIECE_MOST.
+        if len > ARENA {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
@@ -118,7 +121,7 @@ impl Staging {
                 .iter()
                 .position(|a| a.as_ref().is_some_and(|a| a.usage.reusable(finished)));
             let Some(i) = free else {
-                return Err(want(false));
+                return Err(want(len > ARENA_PIECE_MOST));
             };
             self.arenas[i].as_mut().unwrap().used = 0;
             self.current = Some(i);
@@ -200,6 +203,20 @@ impl Staging {
         }
     }
 
+    /// On allocation failure only: return arenas whose queued pieces
+    /// and GPU submissions have all completed, even the current arena.
+    /// Drop the returned resources outside the staging lock.
+    pub(crate) fn reclaim_finished(&mut self, finished: u64) -> Vec<ID3D12Resource> {
+        let mut released = Vec::new();
+        for (i, slot) in self.arenas.iter_mut().enumerate() {
+            if slot.as_ref().is_some_and(|a| a.usage.reusable(finished)) {
+                if self.current == Some(i) { self.current = None; }
+                released.push(slot.take().unwrap().buffer);
+            }
+        }
+        released
+    }
+
     /// Takes spare arenas no upload has used for a while. Keep the current
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
@@ -216,6 +233,7 @@ impl Staging {
 
 /// Upload memory a [`Staging::cut`] wants made: an arena, or a buffer of
 /// its own of `len` bytes.
+#[derive(Clone, Copy)]
 pub(crate) struct Want {
     len: u64,
     own: bool,

@@ -101,10 +101,14 @@ impl UploadOrder {
     fn landing_ranges<'a>(&self, generation: u64, ranges: &'a [(usize, usize)]) -> std::borrow::Cow<'a, [(usize, usize)]> {
         let mut result = std::borrow::Cow::Borrowed(ranges);
         for &(from, to) in self.open.keys() {
-            subtract_write(result.to_mut(), from, to);
+            if result.iter().any(|&(a, b)| a < to && b > from) {
+                subtract_write(result.to_mut(), from, to);
+            }
         }
         for &(_, from, to) in self.writes.iter().filter(|&&(g, _, _)| g > generation) {
-            subtract_write(result.to_mut(), from, to);
+            if result.iter().any(|&(a, b)| a < to && b > from) {
+                subtract_write(result.to_mut(), from, to);
+            }
         }
         result
     }
@@ -219,15 +223,21 @@ impl Readback {
     fn buffer(&self, host: &Host, number: u64) -> Option<ID3D12Resource> {
         const MOST: usize = 4;
         let finished = crate::host::finished();
-        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(b) = buffers.iter_mut().find(|(_, used)| *used <= finished) {
-            b.1 = number;
-            return Some(b.0.clone());
+        {
+            let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            // The fence alone does not prove that the CPU has released
+            // every readback reference. Never overwrite an outstanding copy.
+            if let Some(b) = buffers.iter_mut().find(|(b, used)| *used <= finished && crate::host::references(b) == 1) {
+                b.1 = number;
+                return Some(b.0.clone());
+            }
         }
+        // Allocation may enter the driver: do not hold the pool lock.
         let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
         crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
         add(BUFFERS, 1);
         add(BUFFER_BYTES, self.len as u64);
+        let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
         if buffers.len() < MOST {
             buffers.push((buffer.clone(), number));
         }
@@ -633,9 +643,21 @@ impl Copy {
 /// A copy recorded behind a submission, landed once it has run.
 pub(crate) struct Back {
     copy: Copy,
+    /// Unique entry, removed even when the host list is reset or abandoned.
+    ticket: Option<u64>,
     submission: u64,
     /// The frame it was sent in.
     frame: u64,
+}
+
+impl Drop for Back {
+    fn drop(&mut self) {
+        let Some(ticket) = self.ticket else { return };
+        let mut in_air = self.copy.rb.in_air.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = in_air.iter().position(|&(id, _)| id == ticket) {
+            in_air.remove(i);
+        }
+    }
 }
 
 /// The ranges of readback objects the lists of `runs` declared written
@@ -742,22 +764,26 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64, submissio
     if copies.is_empty() {
         return;
     }
+    static NEXT_TICKET: AtomicU64 = AtomicU64::new(1);
     let mut backs = Vec::with_capacity(copies.len());
     for c in copies {
         #[cfg(feature = "diagnostics")]
         let compare = c.verify.is_some();
         #[cfg(not(feature = "diagnostics"))]
         let compare = false;
-        if compare {
+        let ticket = if compare {
             #[cfg(feature = "diagnostics")]
             add(VERIFY_COPIES, 1);
+            None
         } else {
             add(COPIES, 1);
             add(COPY_BYTES, c.bytes());
             c.rb.sent.fetch_add(1, Relaxed);
-            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back((submission, frame));
-        }
-        backs.push(Back { copy: c, frame, submission });
+            let id = NEXT_TICKET.fetch_add(1, Relaxed);
+            c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back((id, frame));
+            Some(id)
+        };
+        backs.push(Back { copy: c, frame, ticket, submission });
     }
     last.defer_readback_backs(backs);
 }
@@ -776,14 +802,25 @@ pub(crate) fn bind_submission(backs: &mut [Back], submission: u64) {
 }
 
 /// The hash of the object's title memory now; `None` if not readable.
+const HASH_CHUNK: usize = 64 << 10;
+
 fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     thread_local! {
         static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
-        s.resize(rb.len, 0);
-        crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
+        s.resize(rb.len.min(HASH_CHUNK), 0);
+        let mut hash = blake3::Hasher::new();
+        let mut at = 0;
+        while at < rb.len {
+            let n = (rb.len - at).min(HASH_CHUNK);
+            let bytes = &mut s[..n];
+            if !crate::host::read_title((rb.start + at) as *const u8, bytes) { return None; }
+            hash.update(bytes);
+            at += n;
+        }
+        Some(*hash.finalize().as_bytes())
     })
 }
 
@@ -800,12 +837,7 @@ pub(crate) fn land(backs: Vec<Back>) {
             verify(c, v);
             continue;
         }
-        {
-            let mut in_air = rb.in_air.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(i) = in_air.iter().position(|&(submission, _)| submission == back.submission) {
-                in_air.remove(i);
-            }
-        }
+        // Back::drop removes this exact ticket after landing (or cancellation).
         let waited = frame.saturating_sub(back.frame);
         add(LATENCY_FRAMES, waited);
         EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
@@ -881,19 +913,41 @@ pub(crate) fn stage_upload(rb: &Readback, at: usize, into: &mut [u8]) -> u64 {
     }
     UPLOAD.with(|scratch| {
         let mut bytes = scratch.borrow_mut();
-        bytes.resize(into.len(), 0);
-        if !crate::host::read_title((rb.start + at) as *const u8, &mut bytes) {
-            bytes.fill(0);
-        }
-        into.copy_from_slice(&bytes);
+        bytes.resize(into.len().min(HASH_CHUNK), 0);
         let mut baseline = rb.baseline.lock().unwrap_or_else(|e| e.into_inner());
-        let mut hash = None;
-        if let Some(b) = baseline.as_mut() {
-            b.0[at..end].copy_from_slice(&bytes);
-        } else if at == 0 && end == rb.len {
-            *baseline = Baseline::from_bytes(&bytes);
-            if baseline.is_none() { hash = Some(*blake3::hash(&bytes).as_bytes()); }
+        let full = at == 0 && end == rb.len;
+        if full && baseline.is_none() { *baseline = Baseline::new(rb.len); }
+        let need_hash = full && baseline.is_none();
+        let mut hasher = blake3::Hasher::new();
+        let mut readable = true;
+        for (i, dst) in into.chunks_mut(HASH_CHUNK).enumerate() {
+            let from = at + i * HASH_CHUNK;
+            let source = &mut bytes[..dst.len()];
+            if !crate::host::read_title((rb.start + from) as *const u8, source) {
+                readable = false;
+                break;
+            }
+            dst.copy_from_slice(source);
+            if let Some(b) = baseline.as_mut() { b.0[from..from + dst.len()].copy_from_slice(source); }
+            if need_hash { hasher.update(source); }
         }
+        if !readable {
+            // Preserve the previous whole-range zero fallback, not a mix
+            // of valid prefix and unreadable suffix. Never read WC mapping.
+            into.fill(0);
+            if let Some(b) = baseline.as_mut() { b.0[at..end].fill(0); }
+            if need_hash {
+                hasher = blake3::Hasher::new();
+                bytes.fill(0);
+                let mut left = into.len();
+                while left != 0 {
+                    let n = left.min(HASH_CHUNK);
+                    hasher.update(&bytes[..n]);
+                    left -= n;
+                }
+            }
+        }
+        let hash = need_hash.then(|| *hasher.finalize().as_bytes());
         // No exact reference and a partial upload: keep the hash unknown,
         // never treat unuploaded bytes as synchronized.
         rb.finish_upload_hash(hash);

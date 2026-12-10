@@ -4407,6 +4407,18 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
     }
 }
 
+/// One bounded allocation retry after releasing fully completed arenas.
+fn make_owned_upload(want: crate::staging::Want) -> Option<crate::staging::Made> {
+    if let Some(made) = want.make() { return Some(made); }
+    let released = {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        sends.staging.reclaim_finished(crate::host::finished())
+    };
+    if released.is_empty() { return None; }
+    drop(released);
+    want.make()
+}
+
 /// Whether [`OWNED_SENDS`] may hold any (asked at every submission).
 static OWNED_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -4477,7 +4489,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> bool {
             Err(want) => {
                 drop(sends);
                 drop(made.take());
-                match want.make() {
+                match make_owned_upload(want) {
                     Some(m) => made = Some(m),
                     None => {
                         no_upload(shadow);
@@ -4546,7 +4558,7 @@ fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) -> bool
             Err(want) => {
                 drop(sends);
                 drop(made.take());
-                match want.make() {
+                match make_owned_upload(want) {
                     Some(m) => made = Some(m),
                     None => { no_upload(shadow); return false; }
                 }
@@ -5281,7 +5293,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         // Nothing stored: both locks let go while it is made.
                         drop(map);
                         drop(upload.take());
-                        match want.make() {
+                        match make_owned_upload(want) {
                             Some(made) => upload = Some(made),
                             None => no_memory = true,
                         }
