@@ -440,7 +440,7 @@ pub(crate) struct State {
     /// asked the list about: a bind of the same takes no lock of the list's.
     /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
     heap_tables: [(u64, [usize; 2], u64); 2],
-    /// The dynamic slots the list holds: title heap, first, count; given
+    /// The dynamic slots the list holds: unique title heap key, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
     /// The host resources of the views made at single slots of the list's
@@ -3795,7 +3795,7 @@ impl State {
             once!("draw: dropped, a root UAV without a bound view heap");
             return false;
         };
-        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
+        let key = (heap.key(), address.unwrap_or(0), 0);
         // Keep the old descriptor slot alive for commands already recorded;
         // allocate another slot rather than modifying it in place.
         if self.root_uav_slots.get(&key).is_some_and(|(_, s)| s.as_ref().is_some_and(|s| s.superseded())) {
@@ -5433,7 +5433,7 @@ impl State {
             return None;
         };
         let host = heap.host()?;
-        let heap_key = std::ptr::from_ref(heap) as usize;
+        let heap_key = heap.key();
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made

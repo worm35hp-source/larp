@@ -9,6 +9,8 @@
 
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
 use crate::resource::{Memory, PAGEABLE_IIDS};
+use std::sync::{Arc, RwLock, Weak};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) mod host;
 #[cfg(test)]
@@ -56,13 +58,40 @@ struct Placement {
     size: u64,
 }
 
+/// The console object owns its storage, but asynchronous descriptor
+/// lookups may hold the storage independently of the console refcount.
 #[repr(C)]
 pub(crate) struct Heap {
     object: Object,
+    storage: Arc<HeapStorage>,
+}
+
+impl std::ops::Deref for Heap {
+    type Target = HeapStorage;
+
+    fn deref(&self) -> &HeapStorage {
+        &self.storage
+    }
+}
+
+/// Only memory allocated by Memory::zeroed (the system allocator).
+/// This wrapper owns the allocation; all descriptor access is through
+/// the existing raw-address record protocol, not references into Memory.
+struct OwnedDescriptors {
+    _memory: Memory,
+}
+// SAFETY: this is an owned system allocation, transferable between threads.
+// Its destructor frees it; the descriptor protocol synchronizes accesses.
+unsafe impl Send for OwnedDescriptors {}
+// SAFETY: shared access cannot mutate or free the allocation through this owner.
+unsafe impl Sync for OwnedDescriptors {}
+
+pub(crate) struct HeapStorage {
+    key: usize,
     desc: HeapDesc,
-    /// The first descriptor: in `memory`, or in the title's own memory.
+    /// The first descriptor: owned memory, or the title's own memory.
     pub(crate) start: u64,
-    memory: Option<Memory>,
+    _memory: Option<OwnedDescriptors>,
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
@@ -75,7 +104,12 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
     unsafe { &*this.cast::<Heap>() }
 }
 
-impl Heap {
+impl HeapStorage {
+    /// Process-unique identity, never an address that an allocator can reuse.
+    pub(crate) fn key(&self) -> usize {
+        self.key
+    }
+
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
         self.desc.kind == SAMPLERS
@@ -126,7 +160,7 @@ impl Heap {
     }
 
     /// The handle past this heap's last descriptor (its start for a kind
-    /// with no step, where [`Heap::index`] finds none). A handle at or past
+    /// with no step, where [`HeapStorage::index`] finds none). A handle at or past
     /// the start lies in the heap exactly when it is below this: for
     /// integers, floor((handle - start) / step) < count is
     /// handle - start < step * count. A run of handles from one that lies in
@@ -142,49 +176,45 @@ const SHADER_VISIBLE: u32 = 1;
 
 #[cfg(test)]
 pub(crate) fn test_view_heap() -> Box<Heap> {
-    Box::new(Heap { object: Object::new(&FUNCTIONS),
-        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
-        start: 0, memory: None, host: Default::default(), pending: Default::default() })
+    Box::new(Heap {
+        object: Object::new(&FUNCTIONS),
+        storage: Arc::new(HeapStorage {
+            key: next_heap_key(),
+            desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
+            start: 0, _memory: None, host: Default::default(), pending: Default::default(),
+        }),
+    })
 }
 
-/// Shader-visible heaps by address range, for mirroring descriptor writes:
-/// start, end, heap. Changed when a heap is made or dropped, and held by
-/// [`release_dynamic`] over its use of one.
-static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
-
-/// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
-/// recording thread asks at every descriptor the title writes, and a lock's
-/// count, even one only read, is a line of memory they pass between them. A
-/// list is published whole and stays for the run (a reader may be in it):
-/// one for each heap made or dropped, a few a run. A reader in an older
-/// list may find a heap dropped since, where the lock had the drop wait for
-/// it: only for a descriptor the title writes into a heap it is releasing,
-/// whose callers used the heap past the lock as well.
-static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-
-/// Changes [`SHADER_HEAPS`] by `f` and publishes only a changed list.
-/// Old snapshots are still retained for lock-free readers.
-fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>) -> bool) {
-    let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-    if !f(&mut heaps) {
-        return;
-    }
-    let read = Box::leak(Box::new(heaps.clone()));
-    SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
+/// Heap identities are never recycled, including after a console object
+/// is destroyed. Zero is reserved for draw-cache initial state.
+fn next_heap_key() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("descriptor heap identity exhausted")
 }
 
-/// The shader-visible heap holding `handle`, and the descriptor's index.
-fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
-    // SAFETY: null, or a list published for the run.
-    let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
-    let &(_, _, at) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
-    // SAFETY: a heap is in the list until it is dropped, and the title
-    // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
-    let heap = unsafe { &*(at as *const Heap) };
-    Some((heap, heap.index(handle)?))
+struct HeapRange {
+    start: u64,
+    end: u64,
+    key: usize,
+    storage: Weak<HeapStorage>,
+}
+
+/// Only registry lookup/publication takes this lock. The returned Arc
+/// keeps the allocation and host heap alive without holding the registry
+/// across descriptor, cache or resource locks.
+static SHADER_HEAPS: RwLock<Vec<HeapRange>> = RwLock::new(Vec::new());
+
+fn shader_slot(handle: u64) -> Option<(Arc<HeapStorage>, u32)> {
+    let storage = {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        heaps.iter().find_map(|h| {
+            (h.start..h.end).contains(&handle).then(|| h.storage.upgrade()).flatten()
+        })
+    }?;
+    let index = storage.index(handle)?;
+    Some((storage, index))
 }
 
 /// Makes the host descriptor for what the title wrote at `handle`, if it
@@ -194,7 +224,7 @@ fn mirror(handle: u64, by: host::By) {
         return;
     };
     // The host heap is there (it is published once, after the writes that
-    // waited were replayed, [`Heap::host`]): nothing waits, and the lock
+    // waited were replayed, [`HeapStorage::host`]): nothing waits, and the lock
     // over the waiting writes is not taken.
     if let Some(host) = heap.host.get() {
         if let Some(host) = host {
@@ -268,7 +298,8 @@ pub(crate) fn view_slot_returning(handle: u64) {
         && let Some(Some(host)) = heap.host.get()
         && host.keeps(index)
     {
-        mirror_now(handle);
+        // Use the pinned heap rather than looking the address up again.
+        host.mirror_by(index, handle, host::By::Drain);
     }
 }
 
@@ -288,7 +319,7 @@ pub(crate) fn remake(handle: u64, by: host::By) {
 /// The title address of the top level that the structure view at `handle`
 /// names, if a shader-visible heap holds one there.
 pub(crate) fn structure_view_at(handle: u64) -> Option<u64> {
-    shader_slot(handle)?;
+    let (_storage, _) = shader_slot(handle)?;
     view(handle).as_ref().and_then(structure_address)
 }
 
@@ -316,13 +347,16 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
     }
 }
 
-/// Gives back dynamic slots of the host heap behind the title heap at
-/// `heap`, if that heap still exists.
-pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+/// Gives back dynamic slots only to the same heap lifetime that issued
+/// them. An old draw list cannot return slots into a new heap at a reused
+/// console object address.
+pub(crate) fn release_dynamic(key: usize, first: u32, n: u32) {
+    let storage = {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        heaps.iter().find(|h| h.key == key).and_then(|h| h.storage.upgrade())
+    };
+    if let Some(storage) = storage
+        && let Some(Some(host)) = storage.host.get()
     {
         host.release(first, n);
     }
@@ -330,14 +364,18 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        let at = std::ptr::from_ref::<Heap>(self) as usize;
-        shader_heaps_change(|heaps| {
-            let before = heaps.len();
-            heaps.retain(|&(_, _, h)| h != at);
-            heaps.len() != before
-        });
-        // Both caches are keyed by the HostHeap's address, which a later
-        // Box<Heap> may reuse. Drop them before this heap's fields go.
+        let key = self.storage.key;
+        // The title object is going away: stop new lookups immediately.
+        // Existing lookups own an Arc and can finish without this lock.
+        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        heaps.retain(|h| h.key != key);
+    }
+}
+
+impl Drop for HeapStorage {
+    fn drop(&mut self) {
+        // Both caches are keyed by HostHeap's address. Remove them before
+        // the allocation can be reused, after the last lookup has finished.
         if let Some(Some(host)) = self.host.get() {
             crate::draw::forget_heap(host);
             crate::memory::forget_heap(host);
@@ -1537,7 +1575,10 @@ pub(crate) enum Named {
 /// numbers the title wrote into data (`crate::tableslots`).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn named(handle: u64) -> Named {
-    if !shader_slot(handle).is_some_and(|(heap, _)| !heap.samplers()) {
+    let Some((storage, _)) = shader_slot(handle) else {
+        return Named::Outside;
+    };
+    if storage.samplers() {
         return Named::Outside;
     }
     let [tag, i, generation] = read_record::<3>(handle);
@@ -1710,7 +1751,7 @@ fn event_record(handle: u64, view: View) {
 /// Runs `f`, a write at `handle`, while no making of the slot's host slot
 /// runs: under its host heap's lock over the slots' records
 /// (`host::HostHeap::apart`), or, before the host heap is made, under the
-/// lock its making replays the slots written by then under ([`Heap::host`]).
+/// lock its making replays the slots written by then under ([`HeapStorage::host`]).
 /// `f` may take the texture registry's lock (after those, as every making
 /// does) and no lock of this module's.
 fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
@@ -1925,17 +1966,22 @@ pub(crate) extern "system" fn create_heap(
     let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
-        desc,
-        start,
-        memory,
-        host: std::sync::OnceLock::new(),
-        pending: Default::default(),
+        storage: Arc::new(HeapStorage {
+            key: next_heap_key(),
+            desc,
+            start,
+            _memory: memory.map(|memory| OwnedDescriptors { _memory: memory }),
+            host: std::sync::OnceLock::new(),
+            pending: Default::default(),
+        }),
     });
-    if visible {
-        let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        shader_heaps_change(|heaps| {
-            heaps.push((start, start + size, at));
-            true
+    if visible && !out.is_null() && object::is(iid, &HEAP_IIDS) {
+        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+        heaps.push(HeapRange {
+            start,
+            end: start + size,
+            key: heap.key(),
+            storage: Arc::downgrade(&heap.storage),
         });
     }
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
@@ -1974,6 +2020,22 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
+
+    #[test]
+    fn heap_storage_outlives_the_console_object_and_keys_are_not_reused() {
+        let old = super::test_view_heap();
+        let key = old.key();
+        let pinned = old.storage.clone();
+        let weak = super::Arc::downgrade(&pinned);
+        drop(old);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(pinned.key(), key);
+        let new = super::test_view_heap();
+        assert_ne!(new.key(), key);
+        drop(pinned);
+        assert!(weak.upgrade().is_none());
+    }
+
 
     fn empty_views() -> super::Views {
         super::Views {
