@@ -846,7 +846,11 @@ pub fn unlocking(lock: Lock) {
     // A taken buffer: no final range; the whole buffer goes up from title
     // memory to its copy ahead of the next submission.
     if seen.is_some() && lock.mode != 1 && is_taken(&resource) {
-        let now = crate::shadow::taken_written(resource.memory as u64);
+        let now = if lock.mode == 5 && seen == Some(true) {
+            crate::shadow::taken_written_range(resource.memory as u64, Some((lock.ptr, lock.size)))
+        } else {
+            crate::shadow::taken_written(resource.memory as u64)
+        };
         if registry_on()
             && let Some(b) = registry().get_mut(&resource.memory)
         {
