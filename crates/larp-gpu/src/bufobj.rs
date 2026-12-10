@@ -755,13 +755,13 @@ pub(crate) fn registered_over(start: usize, len: usize) {
 
 /// The objects of `map` sharing a byte with `[at, end)`.
 fn meeting(map: &BTreeMap<usize, Arc<Object>>, at: usize, end: usize) -> impl Iterator<Item = &Arc<Object>> {
-    // Objects starting inside the query cannot terminate the scan: a
-    // zero-sized entry may sit inside a preceding live object's span.
-    // Only the predecessor of at can overlap from below in a disjoint map.
+    // Empty registrations are not byte owners, but may be interspersed
+    // with live objects. Skip them before deciding whether to stop.
     map.range(..end)
         .rev()
-        .take_while(move |(_, o)| o.start >= at || o.start.saturating_add(o.len) > at)
-        .filter(move |(_, o)| o.len != 0 && o.start.saturating_add(o.len) > at && at < end)
+        .filter(|(_, o)| o.len != 0)
+        .take_while(move |(_, o)| o.start.saturating_add(o.len) > at)
+        .filter(move |_| at < end)
         .map(|(_, o)| o)
 }
 
