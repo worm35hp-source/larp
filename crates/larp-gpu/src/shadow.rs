@@ -140,6 +140,8 @@ pub(crate) struct Shadow {
     backing: u64,
     /// No new title snapshots may be staged into a discarded allocation.
     discarded: std::sync::atomic::AtomicBool,
+    /// A shared GPU address directory cannot distinguish renamed backings.
+    address_pinned: std::sync::atomic::AtomicBool,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2068,6 +2070,7 @@ impl Shadow {
             uploaded_generation: 0,
             backing: 0,
             discarded: std::sync::atomic::AtomicBool::new(false),
+            address_pinned: std::sync::atomic::AtomicBool::new(false),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2165,6 +2168,29 @@ impl Shadow {
     }
 
     pub(crate) fn backing(&self) -> u64 { self.backing }
+
+    /// Pin a generation before exposing its GPU address through the shared
+    /// directory. A later full discard must keep this physical allocation.
+    /// The upload lock serializes the first pin with the discard decision.
+    pub(crate) fn pin_by_address(&self) -> bool {
+        if !self.taken && self.uploaded.is_none() { return true; }
+        if self.address_pinned.load(Ordering::Acquire) { return true; }
+        let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if self.discarded.load(Ordering::Acquire) { return false; }
+        self.address_pinned.store(true, Ordering::Release);
+        true
+    }
+
+    /// Lists recorded before promotion have only held the copy; they
+    /// need a normal refresh before the host prepares their steps.
+    pub(crate) fn needs_promotion_refresh(&self) -> bool {
+        self.uploaded.as_ref().is_some_and(|o| !o.in_class() && o.generation() == self.uploaded_generation)
+            && !self.discarded.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn prepare_promoted(self: &Arc<Self>) {
+        self.promote_if_left();
+    }
 
     /// An old descriptor must not be reused for a new command after discard
     /// or after the allocation has left the uploaded class.
@@ -3924,7 +3950,10 @@ pub(crate) fn discard_object(object: &Arc<crate::bufobj::Object>, address: usize
         }
         // Serialize against any upload that already resolved this allocation.
         let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(old) = &entry.shadow { old.discarded.store(true, Ordering::Release); }
+        if let Some(old) = &entry.shadow {
+            if old.address_pinned.load(Ordering::Acquire) { return; }
+            old.discarded.store(true, Ordering::Release);
+        }
         object.advance_generation();
         crate::descriptor::stage::changed(start, entry.end);
         entry.shadow.take()
@@ -3972,6 +4001,7 @@ pub(crate) fn discard_taken(start: usize, len: usize, readback: Option<&crate::c
             return;
         }
         let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        if old.address_pinned.load(Ordering::Acquire) { return; }
         let next = NEXT_BACKING.fetch_add(1, Ordering::Relaxed);
         if let Some(rb) = readback {
             if !crate::copyback::readbacks::discard_backing(rb, entry.backing, next) { return; }
