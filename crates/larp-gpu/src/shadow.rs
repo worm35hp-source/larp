@@ -459,12 +459,23 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    // Snapshot live copies and prune dead weak entries under the registry
+    // lock. Dirty/sent locks and the last strong Arc are handled outside it.
+    let live = {
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(carded.len());
+        carded.retain(|weak| {
+            if let Some(shadow) = weak.upgrade() {
+                live.push(shadow);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    };
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|weak| {
-        let Some(shadow) = weak.upgrade() else {
-            return false;
-        };
+    for shadow in live {
         let ranges = shadow
             .card()
             .map(|c| {
@@ -479,8 +490,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         if !ranges.is_empty() {
             out.push((shadow, ranges));
         }
-        true
-    });
+    }
     out
 }
 
@@ -4695,13 +4705,19 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
 
 /// The title released it; lists that still hold its copy keep it alive.
 pub(crate) fn unregister(resource: usize, start: u64) {
-    let mut map = buffers_mut();
-    // Another buffer or a window answers for its range from now on (told
-    // under the lock).
-    if let Some(entry) = map.remove(&(start, resource)) {
-        note_entry_removed(start, &entry);
-        crate::descriptor::stage::changed(start, entry.end);
-    }
+    let entry = {
+        let mut map = buffers_mut();
+        // Another buffer or a window answers for its range from now on
+        // (told under the lock).
+        let entry = map.remove(&(start, resource));
+        if let Some(entry) = &entry {
+            note_entry_removed(start, entry);
+            crate::descriptor::stage::changed(start, entry.end);
+        }
+        entry
+    };
+    // GPU resource and readback destruction can enter the driver.
+    drop(entry);
 }
 
 /// The title buffer holding `address`, as (start, length), without making

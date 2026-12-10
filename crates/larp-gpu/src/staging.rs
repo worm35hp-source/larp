@@ -165,13 +165,19 @@ impl Staging {
     /// piece, else [`Staging::cut`]. What of `made` is not used stays in it,
     /// for the caller to drop with its lock let go.
     pub(crate) fn cut_from(&mut self, len: u64, made: &mut Option<Made>) -> Result<Piece, Want> {
+        // A producer can have filled the allocation gap while our lock
+        // was released to make a buffer. Reuse an existing arena first.
+        let want = match self.cut(len) {
+            Ok(piece) => return Ok(piece),
+            Err(want) => want,
+        };
         match made.take().map(|m| self.cut_with(len, m)) {
             Some(Ok(piece)) => Ok(piece),
             Some(Err(m)) => {
                 *made = Some(m);
-                self.cut(len)
+                Err(want)
             }
-            None => self.cut(len),
+            None => Err(want),
         }
     }
 
@@ -291,6 +297,19 @@ mod tests {
         assert!(!usage.expired(14, idle_since));
         assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
         assert!(usage.expired(14, idle_since + IDLE_MS));
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 upload buffers"]
+    fn a_racing_allocation_does_not_add_an_unneeded_arena() {
+        let mut staging = Staging::new("test upload", |_, _| {});
+        let make = || Want { len: 16, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let first = staging.cut_with(16, make()).ok().unwrap();
+        let mut extra = Some(make());
+        let next = staging.cut_from(16, &mut extra).ok().unwrap();
+        assert_eq!(first.arena, next.arena);
+        assert!(extra.is_some(), "caller drops unused allocation outside lock");
+        assert_eq!(staging.arenas.len(), 1);
     }
 
     #[test]

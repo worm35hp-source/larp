@@ -442,15 +442,20 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     let end = start + len;
     let mut map = objects_mut();
     let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
+    let mut retired = Vec::with_capacity(over.len());
     for s in over {
         if let Some(old) = map.remove(&s) {
             *old.lock_alive() = false;
             add(OVER, 1);
+            retired.push(old);
         }
     }
     map.insert(start, rb);
     ANY.store(true, Ordering::Release);
     drop(map);
+    // The last Arc can own large baseline and D3D12 readback allocations.
+    // Never destroy those while other threads are excluded from OBJECTS.
+    drop(retired);
     add(MADE + usize::from(coherent), 1);
     add(MADE_BYTES + usize::from(coherent), len as u64);
     tracing::debug!(
@@ -485,6 +490,8 @@ pub(crate) fn released(start: usize) -> bool {
     let mut map = objects_mut();
     let Some(rb) = map.remove(&start) else { return false };
     *rb.lock_alive() = false;
+    drop(map);
+    drop(rb);
     add(RELEASED, 1);
     true
 }
@@ -693,6 +700,10 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     let mut out = Vec::with_capacity(writes.len());
     for (rb, shadow, ranges) in writes {
         if !*rb.lock_alive() {
+            continue;
+        }
+        // Avoid allocating a readback for an already-replaced backing.
+        if rb.order.lock().unwrap_or_else(|e| e.into_inner()).backing != shadow.backing() {
             continue;
         }
         let Some(buffer) = rb.buffer(host, number) else {
