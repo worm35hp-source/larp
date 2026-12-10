@@ -1213,6 +1213,12 @@ pub(crate) fn host_ram_ok() -> bool {
     host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
 }
 
+/// Conservative headroom for adaptive RAM rebuilds, above the configured
+/// native floor. The budget limits a sweep, not future title allocations.
+pub(crate) fn adaptive_ram_headroom() -> u64 {
+    available_physical_ram().map_or(u64::MAX, |a| a.saturating_sub(host_ram_floor_mb() << 20))
+}
+
 #[cfg(test)]
 mod host_ram_floor_tests {
     use super::*;

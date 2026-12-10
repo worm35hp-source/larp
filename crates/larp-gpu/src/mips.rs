@@ -1694,7 +1694,7 @@ impl Store {
         self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let Some(f) = crate::cardmem::figures_for_trim() else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
@@ -1820,6 +1820,9 @@ pub(crate) fn submission() {
 pub(crate) fn trim_for_adaptive() -> Option<u64> {
     let mut g = MIPS.try_lock().ok()?;
     let Some(m) = g.as_mut() else { return Some(0) };
+    // The sweep may be the first chance after a new allocation in the
+    // same frame; repeat the pressure check, not just the cache ceiling.
+    m.store.looked = None;
     m.store.trim();
     let finished = crate::host::finished();
     let frame = crate::frame::current();

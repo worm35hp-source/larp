@@ -327,10 +327,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
-        return None;
-    }
+    // (`crate::cardmem::reserve_placement`), and [`CARD_MOST`] at most.
+    let reservation = crate::cardmem::reserve_placement(size)?;
     if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
@@ -338,6 +336,8 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    } else {
+        reservation.commit();
     }
     buffer
 }
@@ -427,11 +427,12 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
-        if room {
-            MAPPED[0].fetch_sub(size, Ordering::Relaxed);
-        }
+    let Some(reservation) = crate::cardmem::reserve_placement(size) else {
+        MAPPED[2].fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
+    if MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+        MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
     }
@@ -439,6 +440,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     if made.is_none() {
         MAPPED[0].fetch_sub(size, Ordering::Relaxed);
     } else {
+        reservation.commit();
         MAPPED[1].fetch_add(1, Ordering::Relaxed);
     }
     made
@@ -1668,7 +1670,7 @@ pub(crate) fn let_go_idle() {
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         // With the card's memory at its target, a window whose copy is in
         // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+        let vram_tight = crate::cardmem::figures_for_trim().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
         let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
         let idle: Vec<(u64, u64)> = map
             .iter()
@@ -1696,7 +1698,7 @@ pub(crate) fn let_go_idle() {
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         // Hand off release-only Shadow drop to bounded larp-reaper once
         // in-flight submissions complete (never blocks the submit thread).
-        let bytes = if shadow.carded() { shadow.len.next_multiple_of(1 << 16) } else { 0 };
+        let bytes = if shadow.mapped || shadow.carded() { shadow.len.next_multiple_of(1 << 16) } else { 0 };
         let credit = crate::cardmem::track_release(bytes);
         crate::host::retire_release(shadow.len as usize, (shadow, credit));
     }
@@ -1746,7 +1748,7 @@ pub(crate) fn adapt_registered_buffers(pressure: crate::cardmem::BufferPressure)
     use crate::cardmem::BufferPressure;
     use std::ops::Bound::{Excluded, Unbounded};
     if !crate::cardmem::adaptive_buffers() { return; }
-    let (trim, budget) = match pressure {
+    let (trim, mut budget) = match pressure {
         BufferPressure::Trim(n) => (true, n.min(256 << 20)),
         BufferPressure::Grow(n) => (false, n.min(128 << 20)),
         BufferPressure::Hold => return,
@@ -1754,6 +1756,15 @@ pub(crate) fn adapt_registered_buffers(pressure: crate::cardmem::BufferPressure)
     // A rebuild in RAM also needs physical memory; do not make a VRAM
     // shortage into a system-RAM shortage.
     if !crate::host::host_ram_ok() { return; }
+    if trim {
+        budget = budget.min(crate::host::adaptive_ram_headroom());
+    } else {
+        // Promotions use the mirrored-card pool, not the uploaded class.
+        // Do not retire a hot RAM backing just to hit CARD_MOST again.
+        if !host().is_some_and(|h| h.card_ready()) { return; }
+        budget = budget.min(CARD_MOST.saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed)));
+    }
+    if budget == 0 { return; }
     static CURSOR: Mutex<Option<(u64, usize)>> = Mutex::new(None);
     let mut candidates = Vec::new();
     {
@@ -1796,17 +1807,19 @@ pub(crate) fn adapt_registered_buffers(pressure: crate::cardmem::BufferPressure)
         let Ok(mut map) = BUFFERS.try_write() else { return };
         for (key, id, size, _, _) in candidates {
             if retired.len() >= 16 || bytes >= budget { break; }
-            // A single large cold buffer can exceed the batch byte target;
-            // it cannot be split. Never exceed the target for promotion.
-            if bytes.saturating_add(size) > budget && (!trim || !retired.is_empty()) { continue; }
+            // Never overshoot either the per-sweep byte limit or the RAM
+            // headroom; one indivisible resource is not an exception.
+            if size > budget.saturating_sub(bytes) { continue; }
             let Some(entry) = map.get_mut(&key) else { continue };
             let Some(copy) = &entry.shadow else { continue };
             if copy.id != id || Arc::strong_count(copy) != 1 || !copy.adaptive_quiet()
+                || entry.taken || !crate::host::long_ago(entry.placement_changed, 10_000, 30)
                 || entry.object.as_ref().is_some_and(|o| !o.rebuildable()) {
                 ADAPTIVE_STATS[8].fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            if trim && !crate::host::long_ago(copy.used.load(Ordering::Relaxed), 2_000, 8) { continue; }
+            if !copy.adaptive_recentness(trim) { continue; }
+            if !trim && size > CARD_MOST.saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed)).saturating_sub(bytes) { continue; }
             // try_unwrap atomically excludes racing upgrades from weak
             // descriptor memo entries and the card's weak copy registry.
             let old = entry.shadow.take().unwrap();
@@ -1814,8 +1827,8 @@ pub(crate) fn adapt_registered_buffers(pressure: crate::cardmem::BufferPressure)
                 Ok(old) => old,
                 Err(old) => { entry.shadow = Some(old); continue; }
             };
-            if !old.adaptive_quiet()
-                || (trim && !crate::host::long_ago(old.used.load(Ordering::Relaxed), 2_000, 8)) {
+            if !old.adaptive_quiet() || !old.adaptive_recentness(trim)
+                || entry.object.as_ref().is_some_and(|o| !o.rebuildable()) {
                 // A weak reader completed between the checks; keep the
                 // physical backing and restore the weak card registry.
                 let old = Arc::new(old);
@@ -2057,6 +2070,17 @@ impl Shadow {
             && !self.address_pinned.load(Ordering::Acquire)
             && !self.ever_gpu_write.load(Ordering::Acquire)
             && (self.uploaded.is_some() || (!self.owned && self.len >= CARD_LEAST))
+    }
+
+    fn adaptive_recentness(&self, trim: bool) -> bool {
+        let on_card = self.uploaded.is_some() || self.carded();
+        let used = self.used.load(Ordering::Relaxed);
+        if trim {
+            on_card && crate::host::long_ago(used, 2_000, 8)
+        } else {
+            !on_card && self.placement_heat.load(Ordering::Relaxed) & 255 >= 8
+                && !crate::host::long_ago(used, 1_000, 4)
+        }
     }
 
     fn adaptive_quiet(&self) -> bool {
@@ -5154,8 +5178,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let copy = match plan {
             Plan::Uploaded(object) => {
                 let size = bytes.next_multiple_of(1 << 16);
-                let made = if size < 1 << 30 && host().is_some_and(|h| h.card_ready()) && crate::cardmem::may_place(size) {
-                    Shadow::uploaded_copy(object.clone(), seen.generation)
+                let made = if size < 1 << 30 && host().is_some_and(|h| h.card_ready()) {
+                    crate::cardmem::reserve_placement(size).and_then(|reservation| {
+                        let made = Shadow::uploaded_copy(object.clone(), seen.generation);
+                        if made.is_some() { reservation.commit(); }
+                        made
+                    })
                 } else {
                     None
                 };
@@ -5257,8 +5285,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             #[cfg(feature = "diagnostics")]
             { entry.ever_backed = true; }
             entry.placement_changed = crate::host::moment();
-            if entry.placement_pending.take().is_some() {
-                note_adaptive(if copy.carded() || copy.uploaded() { 6 } else { 4 }, copy.len.next_multiple_of(1 << 16));
+            if let Some(wanted_ram) = entry.placement_pending.take() {
+                let on_card = copy.carded() || copy.uploaded();
+                // A lazy promotion can lose its budget before first use.
+                // Keep RAM placement until the next deliberate promotion.
+                if !wanted_ram && !on_card { entry.prefer_ram = true; }
+                note_adaptive(if on_card { 6 } else { 4 }, copy.len.next_multiple_of(1 << 16));
             }
             entry.shadow = Some(copy.clone());
             drop(map);

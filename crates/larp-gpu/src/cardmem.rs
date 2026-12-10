@@ -28,7 +28,7 @@
 //! - a cache is dropped (the kept mip textures, `crate::mips` `Store::trim`;
 //!   free space of the layer's heaps);
 //! - what can be placed in the PC's memory instead is placed there
-//!   ([`may_place`], asked when a copy is made);
+//!   ([`reserve_placement`], asked when a copy is made);
 //! - the title's own demand is left to the title, which bounds it by its
 //!   stream budget: that budget stepped down while the world ran had the
 //!   title retry refused loads tens of thousands of times a frame and shed
@@ -155,13 +155,16 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
 fn look_with<T>(read: impl FnOnce(Option<Figures>, u64) -> T) -> T {
-    // Before the look is kept: a later caller with a host gets its own.
-    let Some(host) = crate::host::host_if_initialized() else {
-        return read(None, 0);
-    };
+    look_with_refresh(false, read)
+}
+
+fn look_with_refresh<T>(refresh: bool, read: impl FnOnce(Option<Figures>, u64) -> T) -> T {
+    let host = crate::host::host_if_initialized();
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+    // Do not cache an absent host; still serialize budget reservations.
+    let Some(host) = host else { return read(None, 0) };
+    if !refresh && l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return read(l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
@@ -188,6 +191,15 @@ fn look() -> (Option<Figures>, u64) {
 /// system reports no figures.
 pub(crate) fn figures() -> Option<Figures> {
     look().0
+}
+
+/// The native cache policy sees the same conservative estimate as the
+/// adaptive sweep. Keep the original estimate when the feature is off.
+pub(crate) fn figures_for_trim() -> Option<Figures> {
+    look_with(|f, heaps| f.map(|mut f| {
+        if adaptive_buffers() { f.used = effective_used(f, heaps); }
+        f
+    }))
 }
 
 /// Last available sample for logging. Calling look here could refresh the
@@ -239,7 +251,10 @@ fn placement_ceiling(f: Figures) -> u64 {
 // to one epoch. Texture heap growth since that sample is not free capacity.
 fn effective_used(f: Figures, heaps_at_look: u64) -> u64 {
     let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(heaps_at_look));
-    f.used.saturating_add(grown).saturating_add(PLACED_SINCE.load(Relaxed))
+    f.used.saturating_add(grown)
+        .saturating_add(PLACED_SINCE.load(Relaxed))
+        .saturating_add(PLACING.load(Relaxed))
+        .saturating_add(GROWING.load(Relaxed))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -355,7 +370,9 @@ pub(crate) fn coordinated_pressure(mip_pending: Option<u64>) -> BufferPressure {
         PHASE.store(Phase::Normal as u64, std::sync::atomic::Ordering::Release);
         return BufferPressure::Hold;
     }
-    look_with(|f, heaps| {
+    // A native sweep may have dropped resources after the last cached
+    // DXGI sample. Refresh once here, not on each resource allocation.
+    look_with_refresh(true, |f, heaps| {
         let Some(f) = f else {
             *ctl = Coordinator::new();
             PHASE.store(Phase::Normal as u64, std::sync::atomic::Ordering::Release);
@@ -387,6 +404,14 @@ fn buffer_pressure_at(used: u64, target: u64, reserve: u64) -> BufferPressure {
 #[cfg(test)]
 mod adaptive_tests {
     use super::*;
+    #[test]
+    fn admission_never_wraps_or_spends_unavailable_capacity() {
+        assert!(fits(100, 28, 128));
+        assert!(!fits(100, 29, 128));
+        assert!(!fits(129, 0, 128));
+        assert!(!fits(u64::MAX - 1, 2, u64::MAX));
+    }
+
     #[test]
     fn cache_gets_first_chance_and_pending_release_has_a_bound() {
         let mut ctl = Coordinator::new();
@@ -493,13 +518,32 @@ pub fn texture_drop_status() -> String {
 /// Whether the streamed textures' heaps may grow by `bytes`: the use, with
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
-pub(crate) fn may_grow(bytes: u64) -> bool {
+pub(crate) fn reserve_growth(bytes: u64) -> Option<GrowthReservation> {
     look_with(|f, at_look| {
-        let Some(f) = f else { return true };
-        let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-        let placed = if adaptive_buffers() { PLACED_SINCE.load(Relaxed) } else { 0 };
-        f.used.saturating_add(grown).saturating_add(placed).saturating_add(bytes) <= f.target()
+        let adaptive = adaptive_buffers();
+        if let Some(f) = f {
+            let used = if adaptive {
+                effective_used(f, at_look)
+            } else {
+                let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
+                f.used.saturating_add(grown)
+            };
+            if !fits(used, bytes, f.target()) { return None; }
+        }
+        let bytes = if adaptive { bytes } else { 0 };
+        GROWING.fetch_add(bytes, Relaxed);
+        Some(GrowthReservation(bytes))
     })
+}
+
+/// The D3D12MA call runs outside LOOK. Its allocated heap is subsequently
+/// visible in texheap::bytes; never carry its reservation as extra usage.
+pub(crate) struct GrowthReservation(u64);
+impl Drop for GrowthReservation {
+    fn drop(&mut self) {
+        let _look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        GROWING.fetch_sub(self.0, Relaxed);
+    }
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -508,22 +552,43 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
-pub(crate) fn may_place(bytes: u64) -> bool {
+pub(crate) fn reserve_placement(bytes: u64) -> Option<PlacementReservation> {
     look_with(|f, heaps| {
         let adaptive = adaptive_buffers();
-        if adaptive && phase().blocks_placement() { return false; }
-        let Some(f) = f else { return true };
-        let remaining = if adaptive {
-            placement_ceiling(f).saturating_sub(effective_used(f, heaps))
-        } else {
-            (f.budget / 10 * 8).saturating_sub(f.used.saturating_add(PLACED_SINCE.load(Relaxed)))
-        };
-        // LOOK serializes this reservation with refreshes, so an allocation
-        // cannot reserve against a sample from the previous epoch.
-        if bytes > remaining { return false; }
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-        true
+        if adaptive && phase().blocks_placement() { return None; }
+        if let Some(f) = f {
+            let (used, limit) = if adaptive {
+                (effective_used(f, heaps), placement_ceiling(f))
+            } else {
+                (f.used.saturating_add(PLACED_SINCE.load(Relaxed)).saturating_add(PLACING.load(Relaxed)),
+                 f.budget / 10 * 8)
+            };
+            if !fits(used, bytes, limit) { return None; }
+        }
+        PLACING.fetch_add(bytes, Relaxed);
+        Some(PlacementReservation { bytes, committed: false })
     })
+}
+
+fn fits(used: u64, bytes: u64, limit: u64) -> bool {
+    used <= limit && bytes <= limit - used
+}
+
+/// Keep a reservation alive across sample refreshes until the actual
+/// allocation returns. Failed or refused allocations spend no budget.
+/// A successful allocation remains charged until the next sample.
+pub(crate) struct PlacementReservation { bytes: u64, committed: bool }
+
+impl PlacementReservation {
+    pub(crate) fn commit(mut self) { self.committed = true; }
+}
+
+impl Drop for PlacementReservation {
+    fn drop(&mut self) {
+        let _look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.committed { PLACED_SINCE.fetch_add(self.bytes, Relaxed); }
+        PLACING.fetch_sub(self.bytes, Relaxed);
+    }
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -553,8 +618,11 @@ pub(crate) fn share_pool() -> bool {
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
-/// The bytes [`may_place`] allowed since the last look at the system.
+/// The bytes [`reserve_placement`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+/// In-flight allocations survive a sample refresh.
+static PLACING: AtomicU64 = AtomicU64::new(0);
+static GROWING: AtomicU64 = AtomicU64::new(0);
 
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
