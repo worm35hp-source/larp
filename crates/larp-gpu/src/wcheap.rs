@@ -281,6 +281,21 @@ const LEFTS: usize = 3;
 /// class's rule of `crate::bufobj` holding, it is that object's
 /// registration.
 static ASKED_COHERENT_TAKEN: AtomicBool = AtomicBool::new(false);
+static ASKED_STRICT_INDIRECT_WRITES: AtomicBool = AtomicBool::new(true);
+
+pub fn ask_strict_indirect_writes(enabled: bool) {
+    ASKED_STRICT_INDIRECT_WRITES.store(enabled, Relaxed);
+}
+
+pub(crate) fn strict_indirect_writes() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| std::env::var("LARP_RAGE_INDIRECT_WRITES")
+        .ok().and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        }).unwrap_or_else(|| ASKED_STRICT_INDIRECT_WRITES.load(Relaxed)))
+}
 
 /// Startup setting for experimental coherent heap ownership.
 pub fn ask_coherent_taken(enabled: bool) {
