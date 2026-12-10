@@ -163,7 +163,7 @@ pub(crate) struct Object {
     /// The check's hash of its title bytes and the events it was taken at;
     /// `None` inside when its bytes could not be read.
     #[cfg(feature = "diagnostics")]
-    check: std::sync::Mutex<Option<(u64, Option<u64>)>>,
+    check: std::sync::Mutex<Option<(u64, Option<Vec<Option<u64>>>)>>,
 }
 
 impl Object {
@@ -1023,9 +1023,19 @@ pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
     add(n, 1);
     add(b, bytes.len() as u64);
     #[cfg(feature = "diagnostics")]
-    check::sent(object, bytes);
+    check::sent(object, 0, bytes);
     #[cfg(not(feature = "diagnostics"))]
     let _ = object;
+}
+
+/// A partial close uploads exactly this range, not the whole object.
+pub(crate) fn sent_range(object: &Object, at: usize, bytes: &[u8]) {
+    add(CLOSES, 1);
+    add(CLOSE_BYTES, bytes.len() as u64);
+    #[cfg(feature = "diagnostics")]
+    check::sent(object, at, bytes);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (object, at);
 }
 
 /// A list of a program that stores by address declared every copy in the
@@ -1249,7 +1259,13 @@ pub(crate) mod check {
 
     /// The hash of `object`'s title bytes now; `None` if a page of them
     /// cannot be read.
-    fn read(object: &Object) -> Option<u64> {
+    const BLOCK: usize = 4096;
+
+    fn hashes(bytes: &[u8]) -> Vec<Option<u64>> {
+        bytes.chunks(BLOCK).map(|b| Some(hash(b))).collect()
+    }
+
+    fn read(object: &Object) -> Option<Vec<Option<u64>>> {
         thread_local! {
             static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -1262,7 +1278,7 @@ pub(crate) mod check {
                 return None;
             }
             add(CHECK_BYTES, object.len as u64);
-            Some(hash(&s))
+            Some(hashes(&s))
         })
     }
 
@@ -1277,9 +1293,32 @@ pub(crate) mod check {
     }
 
     /// `bytes`, read from `object`'s title memory just now, went up.
-    pub(crate) fn sent(object: &Object, bytes: &[u8]) {
+    pub(crate) fn sent(object: &Object, at: usize, bytes: &[u8]) {
         let events = object.events.load(Relaxed);
-        *object.check.lock().unwrap_or_else(|e| e.into_inner()) = Some((events, Some(hash(bytes))));
+        let mut slot = object.check.lock().unwrap_or_else(|e| e.into_inner());
+        if at == 0 && bytes.len() == object.len {
+            *slot = Some((events, Some(hashes(bytes))));
+            return;
+        }
+        let Some(end) = at.checked_add(bytes.len()).filter(|&end| end <= object.len) else {
+            *slot = Some((events, None));
+            return;
+        };
+        if bytes.is_empty() { return; }
+        let mut kept = slot.take().and_then(|(_, hashes)| hashes)
+            .unwrap_or_else(|| vec![None; object.len.div_ceil(BLOCK)]);
+        for i in at / BLOCK..=(end - 1) / BLOCK {
+            let from = i * BLOCK;
+            let to = from.saturating_add(BLOCK).min(object.len);
+            // Without the old bytes a partly covered block cannot be
+            // reconstructed. Do not silently bless untracked title writes.
+            kept[i] = if at <= from && to <= end {
+                Some(hash(&bytes[from - at..to - at]))
+            } else {
+                None
+            };
+        }
+        *slot = Some((events, Some(kept)));
     }
 
     /// Where the sweep goes on from, and the frame it last ran in.
@@ -1323,7 +1362,7 @@ pub(crate) mod check {
         CURSOR.lock().unwrap_or_else(|e| e.into_inner()).0 = next;
         for o in todo {
             let before = o.events.load(Relaxed);
-            let Some((at, Some(kept))) = *o.check.lock().unwrap_or_else(|e| e.into_inner()) else {
+            let Some((at, Some(kept))) = o.check.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
                 continue;
             };
             if at != before || o.lock_open() {
@@ -1336,7 +1375,7 @@ pub(crate) mod check {
                 continue;
             }
             match now {
-                Some(now) if now != kept => changed(&o),
+                Some(now) if kept.iter().zip(now.iter()).any(|(a, b)| a.is_some() && a != b) => changed(&o),
                 _ => {}
             }
         }
