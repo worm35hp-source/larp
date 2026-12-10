@@ -392,6 +392,7 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         #[cfg(feature = "diagnostics")]
         coherent: true,
         alive: Mutex::new(true),
+        order: Mutex::default(),
         #[cfg(feature = "diagnostics")]
         copy: Mutex::new(Weak::new()),
         buffers: Mutex::default(),
