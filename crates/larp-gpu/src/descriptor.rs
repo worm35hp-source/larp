@@ -1602,6 +1602,16 @@ pub(crate) extern "system" fn create_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
+    // A writable descriptor is stronger evidence than the allocation's
+    // bind flags. Leave Uploaded before materializing its host view.
+    if handle != 0 {
+        if let Some((base, len)) = crate::resource::buffer_bytes(resource) {
+            crate::bufobj::destination(base as usize, len as usize);
+        }
+        if !counter.is_null() && let Some((base, len)) = crate::resource::buffer_bytes(counter) {
+            crate::bufobj::destination(base as usize, len as usize);
+        }
+    }
     record(handle, view);
 }
 
@@ -1708,7 +1718,11 @@ pub(crate) extern "system" fn create_placed_uav(
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(true, &desc);
-        placed_record(handle, View::Placed(true, resource, desc));
+        let view = View::Placed(true, resource, desc);
+        if handle != 0 && let Some((base, len)) = host::buffer_extent(&view) {
+            crate::bufobj::destination(base as usize, len as usize);
+        }
+        placed_record(handle, view);
     }
 }
 
