@@ -346,6 +346,16 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+static ASKED_CVV_POLICY: AtomicU8 = AtomicU8::new(0);
+static ASKED_CVV_WINDOW: AtomicU64 = AtomicU64::new(4096);
+
+pub fn ask_cvv_policy(policy: u8) {
+    ASKED_CVV_POLICY.store(policy.min(2), Ordering::Relaxed);
+}
+
+pub fn ask_cvv_window(mib: u64) {
+    ASKED_CVV_WINDOW.store(mib.min(4096), Ordering::Relaxed);
+}
 
 /// Experimental cap for loose CPU-visible VRAM windows only.
 /// Keep the original default; zero routes loose windows through shared RAM
@@ -357,7 +367,7 @@ fn window_mapped_limit() -> u64 {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&v| v <= 4096)
-            .unwrap_or(WINDOW_MAPPED_MOST >> 20);
+            .unwrap_or_else(|| ASKED_CVV_WINDOW.load(Ordering::Relaxed));
         tracing::info!(mib, "loose CVV window budget");
         mib << 20
     })
@@ -4993,9 +5003,15 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     // Read-only classification is opt-in until tested on real workloads.
     static POLICY: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
     let (classified, relay) = *POLICY.get_or_init(|| {
-        let policy = std::env::var("LARP_CVV_POLICY").unwrap_or_default();
-        let relay = policy == "classified_relay";
-        let classified = relay || policy == "classified";
+        let policy = std::env::var("LARP_CVV_POLICY").ok();
+        let mode = match policy.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("legacy") => 0,
+            Some("classified") => 1,
+            Some("classified_relay") => 2,
+            _ => ASKED_CVV_POLICY.load(Ordering::Relaxed),
+        };
+        let relay = mode == 2;
+        let classified = mode != 0;
         tracing::info!(classified, relay, "loose CVV placement policy");
         (classified, relay)
     });
