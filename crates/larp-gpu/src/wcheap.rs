@@ -820,8 +820,12 @@ pub fn unlocking(lock: Lock) {
     if lock.mode != 1
         && let Some(object) = lock_object(&lock)
     {
-        crate::bufobj::lock_closing(&object);
-        let how = crate::shadow::object_written(&object);
+        let seen = crate::bufobj::lock_closing(&object);
+        let how = if seen && lock.mode == 5 {
+            crate::shadow::object_written_range(&object, Some((lock.ptr, lock.size)))
+        } else {
+            crate::shadow::object_written(&object)
+        };
         crate::bufobj::closed(&object, how);
         return;
     }
