@@ -153,9 +153,77 @@ pub fn object_rings_making(entering: bool) {
     OBJECT_RING_DEPTH.with(|d| d.set(if entering { d.get() + 1 } else { d.get().saturating_sub(1) }));
 }
 
+/// Decoded RAGE allocation attributes. The CPU kind describes the heap,
+/// not absence/presence of CPU access. The GPU kind's high bit is the
+/// readback mark. Keep unknown access patterns on the mirrored path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Attributes {
+    pub(crate) bind: u16,
+    pub(crate) flags: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    Upload,
+    GpuWrite,
+    Readback,
+    Unknown,
+}
+
+impl Attributes {
+    pub(crate) fn new(bind: u16, flags: u16) -> Self { Self { bind, flags } }
+    pub(crate) fn cpu_kind(self) -> u16 { self.flags & 3 }
+    pub(crate) fn gpu_kind(self) -> u16 { (self.flags >> 3) & 3 }
+    pub(crate) fn readback(self) -> bool { self.gpu_kind() & 2 != 0 }
+    pub(crate) fn gpu_write(self) -> bool { take_bind(self.bind) }
+    pub(crate) fn texture(self) -> bool { self.flags & 0x1F80 == 0x980 }
+    pub(crate) fn access(self) -> Access {
+        if self.texture() { Access::Unknown }
+        else if self.readback() {
+            if self.bind & 0x80 != 0 { Access::Readback } else { Access::Unknown }
+        } else if self.gpu_write() { Access::GpuWrite }
+        else { Access::Upload }
+    }
+
+    /// The coherent heap is CPU-readable. Extend ownership only to
+    /// already analysed GPU-write rings, not arbitrary coherent buffers.
+    fn taken_heap(self, wc: bool, coherent: bool, opt_in: bool, known_ring: bool) -> bool {
+        (wc && self.cpu_kind() <= 1)
+            || (coherent && self.cpu_kind() >= 2 && opt_in && known_ring)
+    }
+}
+
 /// The bind flags the take is for: unordered access, or a copy destination.
 fn take_bind(bind: u16) -> bool {
     bind & 0x80 != 0 || bind == 0x104 || bind == 0x108
+}
+
+#[cfg(test)]
+mod attribute_tests {
+    use super::{Access, Attributes};
+    #[test]
+    fn allocation_bits_are_not_cpu_gpu_ownership_bits() {
+        for cpu in 0..4 {
+            for gpu in 0..4 {
+                let a = Attributes::new(0x80, cpu | (gpu << 3));
+                assert_eq!(a.cpu_kind(), cpu);
+                assert_eq!(a.gpu_kind(), gpu);
+                assert_eq!(a.access(), if gpu & 2 != 0 { Access::Readback } else { Access::GpuWrite });
+            }
+        }
+        assert_eq!(Attributes::new(1, 0).access(), Access::Upload);
+        assert_eq!(Attributes::new(0x104, 0x10).access(), Access::Unknown);
+        assert_eq!(Attributes::new(0x80, 0x980).access(), Access::Unknown);
+    }
+    #[test]
+    fn coherent_ownership_requires_opt_in_and_known_ring() {
+        let a = Attributes::new(0x80, 2);
+        assert!(!a.taken_heap(false, true, false, true));
+        assert!(!a.taken_heap(false, true, true, false));
+        assert!(a.taken_heap(false, true, true, true));
+        assert!(!a.taken_heap(true, false, true, true));
+        assert!(Attributes::new(0x80, 1).taken_heap(true, false, false, false));
+    }
 }
 
 /// The bind the class's rule (`crate::bufobj::decide`) is asked with for
@@ -225,17 +293,13 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     if c.registered.is_some() {
         return Registered::Mirrored;
     }
+    let attrs = Attributes::new(class_bind(&c), c.mem_flags);
     // A readback object (`crate::copyback::readbacks`), in either heap: the
     // readback mark and a GPU-write bind, memory the creation allocated.
     // The GPU's from now on; title memory gets what the lists declare
     // written, copied back behind their submissions. Its title bytes go up
     // once when its copy is made.
-    if c.allocates
-        && c.bind & 0x80 != 0
-        && (c.mem_flags >> 3) & 2 != 0
-        && c.mem_flags & 0x1F80 != 0x980
-        && len > 0
-    {
+    if c.allocates && attrs.access() == Access::Readback && len > 0 {
         let coherent = crate::regions::in_coherent(start, len);
         if (coherent || crate::regions::in_wc_heap(start, len)) && crate::regions::take(start, len) {
             c.registered = Some((start, len, true));
@@ -249,20 +313,22 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     // Experimental extension of the existing ownership policy to coherent
     // allocations. Opt-in until CPU access and release paths are validated.
     static COHERENT_TAKEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let coherent_taken = || {
-        *COHERENT_TAKEN.get_or_init(|| std::env::var("LARP_COHERENT_TAKEN").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")).unwrap_or_else(|_| ASKED_COHERENT_TAKEN.load(Relaxed)))
-            && crate::regions::in_coherent(start, len)
-    };
-    let candidate = c.allocates
-        && take_bind(class_bind(&c))
-        && c.mem_flags & 3 <= 1
-        && c.mem_flags & 0x1F80 != 0x980
-        && (crate::regions::in_wc_heap(start, len) || coherent_taken());
+    let coherent_taken = *COHERENT_TAKEN.get_or_init(|| {
+        std::env::var("LARP_COHERENT_TAKEN")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+            .unwrap_or_else(|_| ASKED_COHERENT_TAKEN.load(Relaxed))
+    });
+    let candidate = c.allocates && attrs.gpu_write() && !attrs.texture()
+        && attrs.taken_heap(
+            crate::regions::in_wc_heap(start, len),
+            coherent_taken && crate::regions::in_coherent(start, len),
+            coherent_taken, c.taken_ring,
+        );
     let left = if !candidate {
         None
     } else if c.ring && !c.taken_ring {
         Some(Left::Ring)
-    } else if (c.mem_flags >> 3) & 2 != 0 {
+    } else if attrs.readback() {
         Some(Left::Readback)
     } else if !crate::regions::take(start, len) {
         Some(Left::Overlap)
@@ -277,7 +343,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     let object = if taken {
         c.decided = Some(Err(crate::bufobj::Out::GpuWrite));
         None
-    } else if c.allocates && len > 0 && c.mem_flags & 0x1F80 != 0x980 {
+    } else if c.allocates && len > 0 && !attrs.texture() {
         let decided = crate::bufobj::decide(class_bind(&c), c.mem_flags, start, len);
         c.decided = Some(decided);
         decided.ok().map(|heap| crate::bufobj::Object::new(start, len, c.bind, c.mem_flags, heap, true, false))
@@ -646,13 +712,17 @@ impl Resource {
     /// `mem_flags & 0x1F80` (format << 7) is 0x980 for textures; `tex_lock`
     /// and `tex_unlock` dispatch on it.
     fn texture(&self) -> bool {
-        self.mem_flags & 0x1F80 == 0x980
+        Attributes::new(self.bind, self.mem_flags).texture()
+    }
+
+    fn owns_memory(&self) -> bool {
+        self.mem_flags & 4 != 0
     }
 
     /// Memory `gbuf_create_resource` allocated (bit 2), from the
     /// write-combined heap (cpu_kind 0 or 1).
     fn owned_here(&self) -> bool {
-        self.mem_flags & 4 != 0 && self.mem_flags & 3 <= 1
+        self.owns_memory() && Attributes::new(self.bind, self.mem_flags).cpu_kind() <= 1
     }
 }
 
@@ -715,7 +785,7 @@ pub fn locked(lock: Lock) {
         if matches!(lock.mode, 4 | 5) {
             crate::copyback::readbacks::opening_write(&rb, lock.ptr, lock.size);
             if lock.mode == 4 && lock.ptr == rb.start && lock.size == rb.len
-                && lock.resource.is_some_and(|r| r.owned_here() && !r.texture()) {
+                && lock.resource.is_some_and(|r| r.owns_memory() && !r.texture()) {
                 crate::shadow::discard_taken(rb.start, rb.len, Some(&rb));
             }
         }
@@ -782,7 +852,7 @@ pub fn locked(lock: Lock) {
     entry.openers += 1;
     drop(open);
     if exclusive && let Some(resource) = lock.resource
-        && resource.owned_here() && !resource.texture() && is_taken(&resource)
+        && resource.owns_memory() && !resource.texture() && is_taken(&resource)
         && lock.ptr == resource.memory && lock.size == resource.len {
         crate::shadow::discard_taken(resource.memory, resource.len, None);
     }
@@ -932,16 +1002,15 @@ pub fn created(resource: Resource, initial_data: bool) {
     // A buffer object of `crate::bufobj`: no final range is made for it.
     let uploaded = object_created(&resource);
     let mine = stale_takes(&resource);
-    if resource.memory == 0 || resource.len == 0 || !resource.owned_here() {
+    if resource.memory == 0 || resource.len == 0 || !resource.owns_memory() {
         return;
     }
     let Some(end) = resource.memory.checked_add(resource.len) else { return };
-    if !crate::regions::in_wc_heap(resource.memory, resource.len) {
-        return;
-    }
+    let wc = resource.owned_here() && crate::regions::in_wc_heap(resource.memory, resource.len);
+    let taken = mine == Some(resource.memory) && crate::regions::in_taken(resource.memory, resource.len);
+    if !wc && !taken { return; }
     #[cfg(feature = "diagnostics")]
-    forget_ended(resource.memory, end);
-    let taken = mine.is_some() && crate::regions::in_taken(resource.memory, resource.len);
+    if wc { forget_ended(resource.memory, end); }
     let ring = CREATING.with(Cell::get).is_some_and(|c| c.ring);
     if registry_on() {
         let mut map = registry();
@@ -972,6 +1041,9 @@ pub fn created(resource: Resource, initial_data: bool) {
     if taken && ring {
         check::now(resource.memory);
     }
+    // Coherent taken buffers use the same lock/release registry but never
+    // publish a write-combined final range.
+    if !wc { return; }
     // A taken buffer and a buffer object have no final range: nothing
     // refreshes their copies.
     if taken || uploaded {
@@ -1014,9 +1086,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
         }
         return;
     }
-    if cpu_kind > 1 {
-        return;
-    }
+    // Coherent taken allocations also have to release their ownership.
     if crate::regions::untake(memory) {
         crate::shadow::let_go_taken(memory as u64);
         #[cfg(feature = "diagnostics")]
@@ -1025,6 +1095,7 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if registry_on() {
         registry().remove(&memory);
     }
+    if cpu_kind > 1 { return; }
     #[cfg(feature = "diagnostics")]
     {
         counts::add(counts::RELEASES, 1);
