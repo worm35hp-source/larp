@@ -684,6 +684,23 @@ pub(crate) fn closing(rb: &Readback) {
     }
 }
 
+/// Explicit write-only lock: avoid hashing the entire object just to
+/// discover a write. Keep the existing full upload and hash bookkeeping
+/// until partial readback landings can be ordered against CPU writes.
+pub(crate) fn closing_write(rb: &Readback) {
+    add(CLOSES, 1);
+    add(CPU_WRITES, 1);
+    add(CPU_WRITE_BYTES, rb.len as u64);
+    #[cfg(feature = "diagnostics")]
+    rb.cpu_writes.fetch_add(1, Relaxed);
+    if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        add(CPU_WRITES_IN_AIR, 1);
+    }
+    if !crate::shadow::readback_written(rb.start as u64) {
+        add(CPU_WRITES_NO_COPY, 1);
+    }
+}
+
 // ----- The check -----
 
 /// The check at a read lock (diagnostics builds), once a frame per
