@@ -556,6 +556,7 @@ pub(crate) fn reserve_placement(bytes: u64) -> Option<PlacementReservation> {
     look_with(|f, heaps| {
         let adaptive = adaptive_buffers();
         if adaptive && phase().blocks_placement() { return None; }
+        if adaptive && f.is_none() { return None; }
         if let Some(f) = f {
             let (used, limit) = if adaptive {
                 (effective_used(f, heaps), placement_ceiling(f))

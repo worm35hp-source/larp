@@ -4194,8 +4194,8 @@ pub(crate) fn object_written_generation(object: &Arc<crate::bufobj::Object>, gen
     };
     match shadow {
         Some(shadow) => {
-            if let Some((address, size)) = range { owned_upload_range(&shadow, address, size); } else { owned_upload(&shadow, Upload::Written); }
-            crate::bufobj::Closed::Sent
+            let staged = if let Some((address, size)) = range { owned_upload_range(&shadow, address, size) } else { owned_upload(&shadow, Upload::Written) };
+            if staged { crate::bufobj::Closed::Sent } else { crate::bufobj::Closed::NotSent }
         }
         None => crate::bufobj::Closed::BeforeUse,
     }
@@ -4205,7 +4205,8 @@ pub(crate) fn object_written_generation(object: &Arc<crate::bufobj::Object>, gen
 /// whole buffer goes up from title memory to its copy, ordered before the
 /// next submission ([`owned_sends`]), or when the copy is made if it is not
 /// yet. Some(true) if it went up now, Some(false) if it waits for the copy,
-/// None if no taken buffer is registered there.
+/// None if no taken buffer is registered there. A false result can also
+/// mean a live backing could not stage its upload.
 /// Full discard of a taken allocation. Do not reuse the address-based
 /// pool heap placement: older command lists still hold that allocation.
 pub(crate) fn discard_taken(start: usize, len: usize, readback: Option<&crate::copyback::readbacks::Readback>) {
@@ -4247,8 +4248,8 @@ pub(crate) fn taken_written_range(start: u64, range: Option<(usize, usize)>) -> 
         .find(|e| e.taken)
         .and_then(|e| e.shadow.clone().filter(|s| s.taken));
     if let Some(shadow) = made {
-        if let Some((address, size)) = range { owned_upload_range(&shadow, address, size); } else { owned_upload(&shadow, Upload::Written); }
-        return Some(true);
+        let staged = if let Some((address, size)) = range { owned_upload_range(&shadow, address, size) } else { owned_upload(&shadow, Upload::Written) };
+        return Some(staged);
     }
     let shadow = {
         let mut map = buffers_mut();
@@ -4261,8 +4262,7 @@ pub(crate) fn taken_written_range(start: u64, range: Option<(usize, usize)>) -> 
             }
         }
     };
-    if let Some((address, size)) = range { owned_upload_range(&shadow, address, size); } else { owned_upload(&shadow, Upload::Written); }
-    Some(true)
+    Some(if let Some((address, size)) = range { owned_upload_range(&shadow, address, size) } else { owned_upload(&shadow, Upload::Written) })
 }
 
 /// The readback object at `start` (`crate::copyback`) holds a CPU write
@@ -4288,11 +4288,10 @@ pub(crate) fn readback_written_range(start: u64, range: Option<(usize, usize)>) 
         }
     };
     if let Some((address, size)) = range {
-        owned_upload_range(&shadow, address, size);
+        owned_upload_range(&shadow, address, size)
     } else {
-        owned_upload(&shadow, Upload::Readback);
+        owned_upload(&shadow, Upload::Readback)
     }
-    true
 }
 
 /// The taken buffer at `start` is released (`crate::wcheap`): out of the
@@ -4432,17 +4431,17 @@ fn first_sends(
 /// queued in one section of [`OWNED_SENDS`]: a later upload holds later
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
-fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+fn owned_upload(shadow: &Arc<Shadow>, why: Upload) -> bool {
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        if shadow.discarded.load(Ordering::Acquire) || !shadow.only_held() { return; }
+        if shadow.discarded.load(Ordering::Acquire) || !shadow.only_held() { return false; }
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
                 // (Made for another length: dropped unlocked.)
                 drop(made);
-                return;
+                return true;
             }
             Err(want) => {
                 drop(sends);
@@ -4451,7 +4450,7 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                     Some(m) => made = Some(m),
                     None => {
                         no_upload(shadow);
-                        return;
+                        return false;
                     }
                 }
             }
@@ -4460,21 +4459,19 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
 }
 
 /// Queue a bounded CPU write without replacing unrelated GPU bytes.
-fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) {
+fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) -> bool {
     let fallback = if shadow.readback.is_some() { Upload::Readback } else { Upload::Written };
     let Some(at) = (address as u64).checked_sub(shadow.start) else {
-        owned_upload(shadow, fallback);
-        return;
+        return owned_upload(shadow, fallback);
     };
     let len = size as u64;
     if len == 0 || at.checked_add(len).is_none_or(|end| end > shadow.len) {
-        owned_upload(shadow, fallback);
-        return;
+        return owned_upload(shadow, fallback);
     }
     let mut made = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        if shadow.discarded.load(Ordering::Acquire) || !shadow.only_held() { return; }
+        if shadow.discarded.load(Ordering::Acquire) || !shadow.only_held() { return false; }
         match sends.staging.cut_from(len, &mut made) {
             Ok(piece) => {
                 let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
@@ -4513,14 +4510,14 @@ fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) {
                 OWNED_WAITING.store(true, Ordering::Release);
                 drop(sends);
                 drop(made);
-                return;
+                return true;
             }
             Err(want) => {
                 drop(sends);
                 drop(made.take());
                 match want.make() {
                     Some(m) => made = Some(m),
-                    None => { no_upload(shadow); return; }
+                    None => { no_upload(shadow); return false; }
                 }
             }
         }

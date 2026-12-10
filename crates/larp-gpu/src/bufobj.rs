@@ -459,7 +459,10 @@ impl ObjectsTable {
 
     fn insert_if_disjoint(&mut self, object: &Arc<Object>) -> bool {
         let end = object.start.saturating_add(object.len);
-        if meeting(&self.map, object.start, end).next().is_some() {
+        // A zero-length entry does not overlap bytes but its exact key
+        // still belongs to the table. Never replace it and double-count bounds.
+        if self.map.contains_key(&object.start)
+            || meeting(&self.map, object.start, end).next().is_some() {
             return false;
         }
         self.map.insert(object.start, object.clone());
@@ -725,8 +728,9 @@ impl ObjectIndex {
         table
             .map
             .range(..=address)
-            .next_back()
+            .rev()
             .map(|(_, o)| o)
+            .find(|o| o.len != 0)
             .filter(|o| address < o.start.saturating_add(o.len))
             .cloned()
     }
@@ -741,8 +745,9 @@ impl ObjectIndex {
         table
             .map
             .range(..=at)
-            .next_back()
+            .rev()
             .map(|(_, o)| o)
+            .find(|o| o.len != 0)
             .is_some_and(|o| {
                 let obj_end = o.start.saturating_add(o.len);
                 at < obj_end && o.in_class() && end <= obj_end
@@ -1025,12 +1030,15 @@ pub(crate) enum Closed {
     Sent,
     /// No copy yet: its first use reads title memory.
     BeforeUse,
+    /// The backing changed or staging could not be allocated. Do not
+    /// report the write as sent or as a first-use upload.
+    NotSent,
 }
 
 /// A close of a write lock on `object` was handled.
 pub(crate) fn closed(object: &Object, how: Closed) {
     match how {
-        Closed::Sent => {}
+        Closed::Sent | Closed::NotSent => {}
         Closed::BeforeUse => {
             add(CLOSES_BEFORE_USE, 1);
             #[cfg(feature = "diagnostics")]
@@ -1627,6 +1635,21 @@ mod tests {
     }
 
     #[test]
+    fn empty_registration_does_not_hide_live_buffer_or_replace_key() {
+        let idx = ObjectIndex::new();
+        let live = make_obj(0x1000, 0x1000, Heap::WcHeap, false);
+        let empty = make_obj(0x1800, 0, Heap::WcHeap, false);
+        assert!(idx.insert_replacing(&live).is_empty());
+        assert!(idx.insert_replacing(&empty).is_empty());
+        assert!(Arc::ptr_eq(&idx.holding(0x1900).unwrap(), &live));
+        assert!(idx.in_one(0x1900, 0x100));
+        assert!(Arc::ptr_eq(&idx.at(0x1800).unwrap(), &empty));
+        let duplicate = make_obj(0x1800, 0, Heap::Coherent, true);
+        assert!(!idx.insert_borrowed(&duplicate));
+        assert_eq!(idx.read().heaps[Heap::WcHeap as usize].count, 2);
+    }
+
+    #[test]
     fn object_index_per_heap_bounds_and_queries_match_reference() {
         let idx = ObjectIndex::new();
         let mut reference: BTreeMap<usize, Arc<Object>> = BTreeMap::new();
@@ -1651,14 +1674,16 @@ mod tests {
                 let ref_at = reference.get(&at).map(Arc::as_ptr);
                 let ref_holding = reference
                     .range(..=at)
-                    .next_back()
+                    .rev()
                     .map(|(_, o)| o)
+                    .find(|o| o.len != 0)
                     .filter(|o| at < o.start.saturating_add(o.len))
                     .map(Arc::as_ptr);
                 let ref_in_one = reference
                     .range(..=at)
-                    .next_back()
+                    .rev()
                     .map(|(_, o)| o)
+                    .find(|o| o.len != 0)
                     .is_some_and(|o| {
                         let o_end = o.start.saturating_add(o.len);
                         at < o_end && o.in_class() && end <= o_end

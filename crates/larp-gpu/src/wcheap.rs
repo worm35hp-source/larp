@@ -820,7 +820,7 @@ pub fn locked(lock: Lock) {
     // by what that is (`crate::copyback::readbacks`).
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
         crate::copyback::readbacks::locked(&rb, matches!(lock.mode, 1 | 3));
-        if matches!(lock.mode, 4 | 5) {
+        if matches!(lock.mode, 2 | 3 | 4 | 5) {
             crate::copyback::readbacks::opening_write(&rb, lock.ptr, lock.size);
             if lock.mode == 4 && lock.ptr == rb.start && lock.size == rb.len
                 && lock.resource.is_some_and(|r| r.owns_memory() && !r.texture()) {
@@ -936,8 +936,8 @@ pub fn unlocking(lock: Lock) {
     }
     // A readback object: a CPU write found at the close goes up whole.
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
-        if matches!(lock.mode, 4 | 5) {
-            crate::copyback::readbacks::closing_write(&rb, lock.ptr, lock.size);
+        if matches!(lock.mode, 2 | 3 | 4 | 5) {
+            crate::copyback::readbacks::closing_write(&rb, lock.ptr, lock.size, lock.mode == 3);
         } else {
             crate::copyback::readbacks::closing(&rb);
         }

@@ -1003,12 +1003,25 @@ pub(crate) fn opening_write(rb: &Readback, address: usize, size: usize) {
     *order.open.entry(range).or_default() += 1;
 }
 
-/// Explicit Discard/NoOverwrite: send the declared window only. Unknown
-/// or unmatched locks retain the existing whole-object change detection.
-pub(crate) fn closing_write(rb: &Readback, address: usize, size: usize) {
+/// Explicit CPU write windows, including read-write, are protected from
+/// older GPU landings until staging. Read-write can be a read only in
+/// practice: avoid uploading when an exact reference proves no change.
+pub(crate) fn closing_write(rb: &Readback, address: usize, size: usize, read_write: bool) {
     let Some(range) = lock_range(rb, address, size) else { closing(rb); return };
-    if !rb.order.lock().unwrap_or_else(|e| e.into_inner()).open.contains_key(&range) {
-        closing(rb);
+    let unchanged = {
+        let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+        if !order.open.contains_key(&range) {
+            drop(order);
+            closing(rb);
+            return;
+        }
+        let unchanged = read_write && range_matches_baseline(rb, range);
+        if unchanged { close_window(&mut order, range); }
+        unchanged
+    };
+    if unchanged {
+        add(CLOSES, 1);
+        add(CLOSE_UNCHANGED, 1);
         return;
     }
     add(CLOSES, 1);
@@ -1025,10 +1038,28 @@ pub(crate) fn closing_write(rb: &Readback, address: usize, size: usize) {
         add(CPU_WRITES_NO_COPY, 1);
     }
     let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    close_window(&mut order, range);
+}
+
+fn close_window(order: &mut UploadOrder, range: (usize, usize)) {
     if let Some(n) = order.open.get_mut(&range) {
         *n -= 1;
         if *n == 0 { order.open.remove(&range); }
     }
+}
+
+/// Caller holds order, preventing a landing or upload from changing the
+/// reference while this bounded comparison runs. No heap allocation.
+fn range_matches_baseline(rb: &Readback, (from, to): (usize, usize)) -> bool {
+    let baseline = rb.baseline.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = baseline.as_ref() else { return false };
+    let mut scratch = [0u8; 4096];
+    for (i, expected) in b.0[from..to].chunks(scratch.len()).enumerate() {
+        let at = rb.start + from + i * scratch.len();
+        let bytes = &mut scratch[..expected.len()];
+        if !crate::host::read_title(at as *const u8, bytes) || bytes != expected { return false; }
+    }
+    true
 }
 
 // ----- The check -----
