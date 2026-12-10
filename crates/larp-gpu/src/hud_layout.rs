@@ -92,27 +92,53 @@ pub(crate) fn viewport(
     original: windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT,
     minimap: bool,
 ) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT> {
-    if !active() { return None; }
-    let &(width, height) = larp_core::NATIVE_OUTPUT.get()?;
-    let (stage_width, stage_height) = virtual_size((width, height), false, 1.0)?;
-    let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
-    let scale = if minimap { f32::from_bits(SCALE.load(Ordering::Relaxed)) } else { 1.0 };
-    let edges = minimap && EDGES.load(Ordering::Relaxed);
-    virtual_size((width, height), edges, scale)?;
-    let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
+    if !active() {
+        return None;
+    }
+    let &output = larp_core::NATIVE_OUTPUT.get()?;
+    let edges = EDGES.load(Ordering::Relaxed);
+    let scale = f32::from_bits(SCALE.load(Ordering::Relaxed));
+    let (left, top, width, height) = viewport_rect(output, minimap, edges, scale)?;
     Some(windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT {
         TopLeftX: left,
-        TopLeftY: 2160.0 * (1.0 - scale),
-        Width: 3840.0 * ratio * scale,
-        Height: 2160.0 * scale,
+        TopLeftY: top,
+        Width: width,
+        Height: height,
         ..original
     })
+}
+
+fn viewport_rect(
+    output: (u32, u32),
+    minimap: bool,
+    selected_edges: bool,
+    selected_scale: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let scale = if minimap { selected_scale } else { 1.0 };
+    let edges = minimap && selected_edges;
+    virtual_size(output, edges, scale)?;
+    let (stage_width, stage_height) = virtual_size(output, edges, 1.0)?;
+    let (width, height) = output;
+    // The edge stage follows the output aspect. Avoid rounding its virtual
+    // dimensions back into a slightly narrower radar viewport.
+    let ratio = if edges {
+        1.0
+    } else {
+        (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32)
+    };
+    let left = if edges { 0.0 } else { 1920.0 * (1.0 - ratio) };
+    Some((
+        left,
+        2160.0 * (1.0 - scale),
+        3840.0 * ratio * scale,
+        2160.0 * scale,
+    ))
 }
 
 
 #[cfg(test)]
 mod tests {
-    use super::{virtual_hud_said, virtual_size};
+    use super::{viewport_rect, virtual_hud_said, virtual_size};
 
     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
     #[test]
@@ -141,5 +167,37 @@ mod tests {
         assert_eq!(virtual_size((0, 1440), true, 1.0), None);
         assert_eq!(virtual_size((3440, 1440), true, f32::NAN), None);
         assert_eq!(virtual_size((16384, 360), true, 0.5), None);
+    }
+
+    #[test]
+    fn screen_edge_radar_fills_the_selected_viewport() {
+        for output in [(2560, 1080), (3440, 1440), (5120, 1440), (3840, 2160)] {
+            assert_eq!(
+                viewport_rect(output, true, true, 1.0),
+                Some((0.0, 0.0, 3840.0, 2160.0)),
+            );
+            assert_eq!(
+                viewport_rect(output, true, true, 0.75),
+                Some((0.0, 540.0, 2880.0, 1620.0)),
+            );
+            assert_eq!(
+                viewport_rect(output, false, true, 0.75),
+                viewport_rect(output, false, false, 1.0),
+            );
+        }
+    }
+
+    #[test]
+    fn centered_2560x1080_radar_keeps_16_9_geometry() {
+        assert_eq!(
+            viewport_rect((2560, 1080), true, false, 1.0),
+            Some((480.0, 0.0, 2880.0, 2160.0)),
+        );
+        assert_eq!(
+            viewport_rect((2560, 1080), true, false, 0.75),
+            Some((480.0, 540.0, 2160.0, 1620.0)),
+        );
+        assert_eq!(viewport_rect((0, 1080), true, true, 1.0), None);
+        assert_eq!(viewport_rect((2560, 1080), true, true, f32::NAN), None);
     }
 }
