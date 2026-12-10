@@ -314,7 +314,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv | Target::CoherentTaken | Target::StrictIndirectWrites => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::CoherentTaken | Target::StrictIndirectWrites | Target::AdaptiveBuffers => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -370,7 +370,7 @@ fn env_values(s: &Setting) -> String {
         }
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
         Target::FirstPerson => format!("{}, or 0 or 1", names()),
-        Target::NvapiCvv | Target::CoherentTaken | Target::StrictIndirectWrites => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::NvapiCvv | Target::CoherentTaken | Target::StrictIndirectWrites | Target::AdaptiveBuffers => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::Language => format!("auto, system, {}", names()),
     }
 }
@@ -398,6 +398,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::CoherentTaken => larp_gpu::wcheap::ask_coherent_taken(value.is_some_and(|v| v >= 0.5)),
         Target::StrictIndirectWrites => larp_gpu::wcheap::ask_strict_indirect_writes(value.unwrap_or(1.0) >= 0.5),
+        Target::AdaptiveBuffers => larp_gpu::cardmem::ask_adaptive_buffers(value.unwrap_or(0.0) >= 0.5),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
@@ -455,7 +456,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::CoherentTaken | Target::StrictIndirectWrites => String::new(),
+        Target::CoherentTaken | Target::StrictIndirectWrites | Target::AdaptiveBuffers => String::new(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
     }
 }
@@ -1030,6 +1031,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::NvapiCvv
             | Target::CoherentTaken
             | Target::StrictIndirectWrites
+            | Target::AdaptiveBuffers
             | Target::FirstPerson
             | Target::Language => None,
         }
@@ -1078,6 +1080,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::NvapiCvv
             | Target::CoherentTaken
             | Target::StrictIndirectWrites
+            | Target::AdaptiveBuffers
             | Target::FirstPerson
             | Target::Language => {}
         }
