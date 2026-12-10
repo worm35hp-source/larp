@@ -825,10 +825,11 @@ pub(crate) fn decide(bind: u16, mem_flags: u16, start: usize, len: usize) -> Res
                 "RAGE buffer allocation attribute sample");
         }
     }
-    if bind & 0x80 != 0 || bind == 0x104 || bind == 0x108 {
+    let attrs = crate::wcheap::Attributes::new(bind, mem_flags);
+    if attrs.gpu_write() {
         return Err(Out::GpuWrite);
     }
-    if (mem_flags >> 3) & 2 != 0 {
+    if attrs.readback() {
         return Err(Out::Readback);
     }
     if crate::regions::in_wc_heap(start, len) {
