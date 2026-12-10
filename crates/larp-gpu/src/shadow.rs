@@ -3766,6 +3766,10 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
 /// the next submission ([`owned_sends`]); before its first use nothing
 /// does (that use reads title memory).
 pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
+    object_written_range(object, None)
+}
+
+pub(crate) fn object_written_range(object: &Arc<crate::bufobj::Object>, range: Option<(usize, usize)>) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
@@ -3776,7 +3780,7 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
+            if let Some((address, size)) = range { owned_upload_range(&shadow, address, size); } else { owned_upload(&shadow, Upload::Written); }
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
@@ -4009,7 +4013,7 @@ fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) {
     };
     let len = size as u64;
     if len == 0 || at.checked_add(len).is_none_or(|end| end > shadow.len)
-        || shadow.readback.is_some() || shadow.uploaded.is_some()
+        || shadow.readback.is_some() || (cfg!(feature = "diagnostics") && shadow.uploaded.is_some())
     {
         owned_upload(shadow, Upload::Written);
         return;
@@ -4024,8 +4028,12 @@ fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) {
                 if !crate::host::read_title(address as *const u8, into) {
                     into.fill(0);
                 }
-                OWNED_UPLOADS[2].fetch_add(1, Ordering::Relaxed);
-                OWNED_UPLOADS[3].fetch_add(len, Ordering::Relaxed);
+                if let Some(object) = &shadow.uploaded {
+                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
+                } else {
+                    OWNED_UPLOADS[2].fetch_add(1, Ordering::Relaxed);
+                    OWNED_UPLOADS[3].fetch_add(len, Ordering::Relaxed);
+                }
                 sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at, len, arena });
                 OWNED_WAITING.store(true, Ordering::Release);
                 drop(sends);
