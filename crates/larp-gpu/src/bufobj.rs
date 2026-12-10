@@ -148,6 +148,8 @@ pub(crate) struct Object {
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
+    /// GPU backing generation, advanced only under the shadow table lock.
+    generation: AtomicU64,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
     /// Its memory is the caller's (the creation's memory field), not
@@ -189,6 +191,7 @@ impl Object {
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
             by_api,
             borrowed,
             used: AtomicBool::new(false),
@@ -207,6 +210,21 @@ impl Object {
     /// Whether a write lock on it is open now.
     pub(crate) fn lock_open(&self) -> bool {
         self.open.load(Relaxed) > 0
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Acquire)
+    }
+
+    /// Only a complete, exclusive write-discard on an owned buffer may
+    /// replace its GPU allocation. Borrowed aliases must keep their backing.
+    pub(crate) fn can_discard(&self, address: usize, len: usize) -> bool {
+        !self.borrowed && self.in_class() && self.open.load(Acquire) == 1
+            && address == self.start && len == self.len && len != 0
+    }
+
+    pub(crate) fn advance_generation(&self) {
+        self.generation.fetch_add(1, Release);
     }
 
     /// It leaves the class for `why` (the first reason only): counted, said
