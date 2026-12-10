@@ -395,11 +395,16 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(all.saturating_sub(pooled))
         )
     });
+    let adaptive = if adaptive_buffers() {
+        let [down, down_bytes, up, up_bytes, ram, ram_bytes, card, card_bytes, blocked] = crate::shadow::adaptive_stats();
+        format!("; adaptive buffers (cumulative): selected RAM {down}/{} MiB, selected VRAM {up}/{} MiB, rebuilt RAM {ram}/{} MiB, rebuilt VRAM {card}/{} MiB, blocked {blocked}",
+            mb(down_bytes), mb(up_bytes), mb(ram_bytes), mb(card_bytes))
+    } else { String::new() };
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{adaptive}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },
