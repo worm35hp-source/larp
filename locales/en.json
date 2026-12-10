@@ -321,6 +321,8 @@
         "setting.motion_blur_scale.about": "Strength of the motion blur, a factor on its length (the title's default is 1).",
         "setting.motion_blur_scale.label": "Motion blur scale",
         "setting.nvapi_cvv.about": "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.",
+  "setting.coherent_taken.label": "Coherent GPU ownership (experimental)",
+  "setting.coherent_taken.about": "Experimental GPU ownership for eligible coherent heap buffers. May reduce copying; can cause corruption or crashes. Off by default. Restart required.",
         "setting.nvapi_cvv.label": "NVAPI CPU-Visible VRAM (CVV)",
         "setting.object_detail_distance.about": "Distance scale of object detail.",
         "setting.object_detail_distance.label": "Object detail distance",
