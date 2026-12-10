@@ -711,14 +711,14 @@ pub fn locked(lock: Lock) {
     // A readback object: a read lock finds the newest copy landed, counted
     // by what that is (`crate::copyback::readbacks`).
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
-        crate::copyback::readbacks::locked(&rb, lock.mode == 1);
+        crate::copyback::readbacks::locked(&rb, matches!(lock.mode, 1 | 3));
         return;
     }
     // A buffer object of `crate::bufobj`: a read lock takes it out of the
     // class (the CPU reads GPU output there); a write lock is noted open on
     // it. Nothing is final in it.
     if let Some(object) = lock_object(&lock) {
-        if lock.mode == 1 {
+        if matches!(lock.mode, 1 | 3) {
             object.leave(crate::bufobj::Leave::ReadLock);
         } else {
             crate::bufobj::lock_opened(&object);
@@ -727,7 +727,7 @@ pub fn locked(lock: Lock) {
     }
     // A read lock on a buffer the GPU owns: the title reads GPU output
     // there, which title memory does not hold (must be 0).
-    if lock.mode == 1 {
+    if matches!(lock.mode, 1 | 3) {
         if let Some(resource) = lock.resource
             && is_taken(&resource)
         {
@@ -741,10 +741,12 @@ pub fn locked(lock: Lock) {
                 );
             }
         }
-        return;
+        if lock.mode == 1 { return; }
     }
     let Some(end) = lock.ptr.checked_add(lock.size) else { return };
-    if !crate::regions::meets_wc_heap(lock.ptr, lock.size) {
+    if !crate::regions::meets_wc_heap(lock.ptr, lock.size)
+        && !lock.resource.is_some_and(|r| is_taken(&r))
+    {
         return;
     }
     crate::finals::end(lock.ptr, end, Ended::LockOpened);
@@ -866,7 +868,7 @@ pub fn unlocking(lock: Lock) {
     let why = match seen {
         None => Some(NotFinal::NoLock),
         Some(false) => Some(NotFinal::StillOpen),
-        _ if lock.mode != 2 => Some(NotFinal::NotWrite),
+        _ if !matches!(lock.mode, 2 | 4 | 5) => Some(NotFinal::NotWrite),
         _ if resource.texture() => Some(NotFinal::Texture),
         _ if !resource.owned_here() || start >= end || !crate::regions::in_wc_heap(start, end - start) => {
             Some(NotFinal::NotOwned)
