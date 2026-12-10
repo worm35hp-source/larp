@@ -1043,7 +1043,7 @@ pub(crate) fn closing(rb: &Readback) {
     if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         add(CPU_WRITES_IN_AIR, 1);
     }
-    if !crate::shadow::readback_written(rb.start as u64) {
+    if !crate::shadow::readback_written(rb) {
         add(CPU_WRITES_NO_COPY, 1);
     }
 }
@@ -1093,7 +1093,7 @@ pub(crate) fn closing_write(rb: &Readback, address: usize, size: usize, read_wri
     }
     // Leave the active window in place until its staging snapshot has
     // installed the generation. Do not hold order across OWNED_SENDS.
-    if !crate::shadow::readback_written_range(rb.start as u64, Some((address, size))) {
+    if !crate::shadow::readback_written_range(rb, Some((address, size))) {
         add(CPU_WRITES_NO_COPY, 1);
     }
     let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
