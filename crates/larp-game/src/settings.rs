@@ -54,6 +54,8 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    CvvPolicy,
+    CvvWindow,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -84,6 +86,8 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
+            Target::CvvPolicy => Some("legacy"),
+            Target::CvvWindow => Some("4096"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
         }
@@ -105,6 +109,8 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::CvvPolicy
+            | Target::CvvWindow
             | Target::FirstPerson
             | Target::Language => false,
         }
@@ -467,6 +473,26 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),
         env: Some("LARP_CVV"),
+    },
+    Setting {
+        key: "cvv_policy",
+        page: Page::Picture,
+        label: "CVV Policy",
+        about: "Legacy: original placement; classified: resource-aware placement; classified_relay: classification plus GPU compare/readback. Experimental; restart required.",
+        target: Target::CvvPolicy,
+        choices: &[c("legacy", 0.0), c("classified", 1.0), c("classified_relay", 2.0)],
+        when: When::Start("CVV placement is selected at startup"),
+        env: Some("LARP_CVV_POLICY"),
+    },
+    Setting {
+        key: "cvv_window_mib",
+        page: Page::Picture,
+        label: "CVV Window (MiB)",
+        about: "Budget for loose mapped VRAM windows only. Zero uses shared RAM for these windows; default 4096 MiB. Restart required.",
+        target: Target::CvvWindow,
+        choices: &[c("0", 0.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("1536", 1536.0), c("2048", 2048.0), c("3072", 3072.0), c("4096", 4096.0)],
+        when: When::Start("CVV window budget is selected at startup"),
+        env: Some("LARP_CVV_WINDOW_MIB"),
     },
     Setting {
         key: "first_person",
