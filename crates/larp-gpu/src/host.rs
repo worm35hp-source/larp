@@ -9713,17 +9713,28 @@ impl Host {
         // All fallback ranges come from one snapshot behind one fence.
         // Join overlapping ranges of the same resource, not merely
         // adjacent pieces, to avoid duplicate PCIe transfers.
-        pieces.sort_unstable_by_key(|(shadow, lo, hi, _)| (std::sync::Arc::as_ptr(shadow) as usize, *lo, *hi));
+        // Preserve the original ordering of different shadows: distinct
+        // physical resources can cover overlapping title addresses. Only
+        // coalesce within consecutive runs of the very same shadow.
         let mut used = 0;
-        for i in 0..pieces.len() {
-            if used != 0 && std::sync::Arc::ptr_eq(&pieces[used - 1].0, &pieces[i].0)
-                && pieces[i].1 < pieces[used - 1].2 {
-                let hi = pieces[i].2;
-                pieces[used - 1].2 = pieces[used - 1].2.max(hi);
-            } else {
-                pieces.swap(used, i);
-                used += 1;
+        let mut from = 0;
+        while from < pieces.len() {
+            let mut end = from + 1;
+            while end < pieces.len() && std::sync::Arc::ptr_eq(&pieces[from].0, &pieces[end].0) {
+                end += 1;
             }
+            pieces[from..end].sort_unstable_by_key(|(_, lo, hi, _)| (*lo, *hi));
+            let first = used;
+            for i in from..end {
+                if used > first && pieces[i].1 < pieces[used - 1].2 {
+                    let hi = pieces[i].2;
+                    pieces[used - 1].2 = pieces[used - 1].2.max(hi);
+                } else {
+                    pieces.swap(used, i);
+                    used += 1;
+                }
+            }
+            from = end;
         }
         pieces.truncate(used);
         let mut total = 0u64;
