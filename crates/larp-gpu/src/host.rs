@@ -9711,8 +9711,8 @@ impl Host {
             }
         }
         // All fallback ranges come from one snapshot behind one fence.
-        // Join overlapping ranges of the same resource, not merely
-        // adjacent pieces, to avoid duplicate PCIe transfers.
+        // Join touching or overlapping ranges of the same resource
+        // to avoid duplicate PCIe transfers and unnecessary copy commands.
         // Preserve the original ordering of different shadows: distinct
         // physical resources can cover overlapping title addresses. Only
         // coalesce within consecutive runs of the very same shadow.
@@ -9726,7 +9726,7 @@ impl Host {
             pieces[from..end].sort_unstable_by_key(|(_, lo, hi, _)| (*lo, *hi));
             let first = used;
             for i in from..end {
-                if used > first && pieces[i].1 < pieces[used - 1].2 {
+                if used > first && pieces[i].1 <= pieces[used - 1].2 {
                     let hi = pieces[i].2;
                     pieces[used - 1].2 = pieces[used - 1].2.max(hi);
                 } else {

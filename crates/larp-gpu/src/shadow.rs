@@ -360,16 +360,31 @@ pub fn ask_cvv_window(mib: u64) {
 /// Experimental cap for loose CPU-visible VRAM windows only.
 /// Keep the original default; zero routes loose windows through shared RAM
 /// without disabling CVV for other resource types.
-fn window_mapped_limit() -> u64 {
-    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
+#[derive(Clone, Copy)]
+struct CvvPlacement {
+    mode: u8,
+    mapped_limit: u64,
+}
+
+/// Freeze policy and cap together at the first loose placement, even
+/// when that window is not eligible for CPU-visible VRAM.
+fn cvv_placement() -> CvvPlacement {
+    static PLACEMENT: std::sync::OnceLock<CvvPlacement> = std::sync::OnceLock::new();
+    *PLACEMENT.get_or_init(|| {
+        let policy = std::env::var("LARP_CVV_POLICY").ok();
+        let mode = match policy.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("legacy") => 0,
+            Some("classified") => 1,
+            Some("classified_relay") => 2,
+            _ => ASKED_CVV_POLICY.load(Ordering::Relaxed),
+        };
         let mib = std::env::var("LARP_CVV_WINDOW_MIB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .filter(|&v| v <= WINDOW_MAPPED_MOST >> 20)
             .unwrap_or_else(|| ASKED_CVV_WINDOW.load(Ordering::Relaxed));
-        tracing::info!(mib, "loose CVV window budget");
-        mib << 20
+        tracing::info!(mode, mib, "loose CVV placement policy and window budget");
+        CvvPlacement { mode, mapped_limit: mib << 20 }
     })
 }
 
@@ -433,9 +448,8 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
-fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+fn window_mapped_for(size: u64, limit: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
-    let limit = window_mapped_limit();
     if !reserve_pool(&MAPPED[0], size, limit) {
         MAPPED[2].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -5119,26 +5133,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
             );
         }
     }
+    // Allocate and initialize outside LOOSE. Relay may initialize CARD_WORK
+    // and allocate through the driver, while other threads need LOOSE.
+    // Recheck the window key at publication; a racing winner stays canonical.
+    drop(map);
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     // Placement only: retain all refresh, snapshot and copy-back paths.
     // Read-only classification is opt-in until tested on real workloads.
-    static POLICY: std::sync::OnceLock<(bool, bool)> = std::sync::OnceLock::new();
-    let (classified, relay) = *POLICY.get_or_init(|| {
-        let policy = std::env::var("LARP_CVV_POLICY").ok();
-        let mode = match policy.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("legacy") => 0,
-            Some("classified") => 1,
-            Some("classified_relay") => 2,
-            _ => ASKED_CVV_POLICY.load(Ordering::Relaxed),
-        };
-        let relay = mode == 2;
-        let classified = mode != 0;
-        tracing::info!(classified, relay, "loose CVV placement policy");
-        (classified, relay)
-    });
+    let placement = cvv_placement();
+    let classified = placement.mode != 0;
+    let relay = placement.mode == 2;
     let read_only = classified && crate::regions::cvv_read_only_window(start as usize, len as usize);
     let mapped = if !classified || read_only {
-        window_mapped_for(len)
+        window_mapped_for(len, placement.mapped_limit)
     } else {
         None
     };
@@ -5184,6 +5191,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     shadow.mapped = is_mapped;
     shadow.card = card;
     let shadow = Arc::new(shadow);
+    let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(winner) = map.get(&(start, len)).cloned() {
+        note(&winner);
+        drop(map);
+        // Return pool accounting and driver resources outside LOOSE.
+        drop(shadow);
+        return Some(winner);
+    }
     if shadow.card.is_some() {
         CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
     }
