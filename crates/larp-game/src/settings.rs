@@ -56,6 +56,7 @@ pub enum Target {
     NvapiCvv,
     CoherentTaken,
     StrictIndirectWrites,
+    AdaptiveBuffers,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -85,7 +86,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::NvapiCvv | Target::CoherentTaken => Some("off"),
+            Target::NvapiCvv | Target::CoherentTaken | Target::AdaptiveBuffers => Some("off"),
             Target::StrictIndirectWrites => Some("on"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
@@ -110,6 +111,7 @@ impl Target {
             | Target::NvapiCvv
             | Target::CoherentTaken
             | Target::StrictIndirectWrites
+            | Target::AdaptiveBuffers
             | Target::FirstPerson
             | Target::Language => false,
         }
@@ -492,6 +494,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("indirect memory policy is fixed for the run"),
         env: Some("LARP_RAGE_INDIRECT_WRITES"),
+    },
+    Setting {
+        key: "adaptive_buffers",
+        page: Page::Picture,
+        label: "Adaptive RAM/VRAM buffers (experimental)",
+        about: "Under VRAM pressure, retire idle CPU-authored buffer copies and rebuild them in RAM on use. With spare VRAM, eligible hot RAM copies can return to VRAM. GPU-written, referenced and pinned buffers are excluded. May increase PCIe transfers. Off by default; restart recommended.",
+        target: Target::AdaptiveBuffers,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("adaptive placement is chosen for the run"),
+        env: Some("LARP_ADAPTIVE_BUFFERS"),
     },
     Setting {
         key: "first_person",
