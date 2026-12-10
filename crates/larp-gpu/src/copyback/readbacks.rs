@@ -110,6 +110,39 @@ impl UploadOrder {
     }
 }
 
+/// Exact CPU-side reference for range updates. Bounded across all live
+/// readbacks, including copies held by in-flight submissions.
+static BASELINE_BYTES: AtomicU64 = AtomicU64::new(0);
+const BASELINE_LIMIT: u64 = 64 << 20;
+struct Baseline(Vec<u8>);
+impl Baseline {
+    fn new(len: usize) -> Option<Self> {
+        BASELINE_BYTES.fetch_update(Relaxed, Relaxed, |n| {
+            n.checked_add(len as u64).filter(|&v| v <= BASELINE_LIMIT)
+        }).ok()?;
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(len).is_err() {
+            BASELINE_BYTES.fetch_sub(len as u64, Relaxed);
+            return None;
+        }
+        bytes.resize(len, 0);
+        Some(Self(bytes))
+    }
+    fn read(start: usize, len: usize) -> Option<Self> {
+        let mut b = Self::new(len)?;
+        crate::host::read_title(start as *const u8, &mut b.0).then_some(b)
+    }
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut b = Self::new(bytes.len())?;
+        b.0.copy_from_slice(bytes);
+        Some(b)
+    }
+    fn hash(&self) -> [u8; 32] { *blake3::hash(&self.0).as_bytes() }
+}
+impl Drop for Baseline {
+    fn drop(&mut self) { BASELINE_BYTES.fetch_sub(self.0.len() as u64, Relaxed); }
+}
+
 /// A readback object.
 pub(crate) struct Readback {
     pub(crate) start: usize,
@@ -137,6 +170,9 @@ pub(crate) struct Readback {
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
+    /// If known, the exact reference; its full hash is computed lazily
+    /// only for implicit CPU writes or diagnostic verification.
+    baseline: Mutex<Option<Baseline>>,
     #[cfg(feature = "diagnostics")]
     landings: AtomicU64,
     /// Read locks by what they found ([`Found`]).
@@ -214,9 +250,12 @@ impl Readback {
     }
 
     /// Publishes an uploaded hash and advances `seq` by 2 under `self.hash`.
-    fn finish_upload(&self, hash: [u8; 32]) {
+    #[cfg(test)]
+    fn finish_upload(&self, hash: [u8; 32]) { self.finish_upload_hash(Some(hash)); }
+
+    fn finish_upload_hash(&self, hash: Option<[u8; 32]>) {
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(hash);
+        *slot = hash;
         self.seq.fetch_add(2, Ordering::Release);
     }
 
@@ -232,9 +271,13 @@ impl Readback {
             return Compared::NotJudged;
         };
         std::sync::atomic::fence(Ordering::Acquire);
-        let slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        let baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
         if self.seq.load(Ordering::Acquire) != seq {
             return Compared::NotJudged;
+        }
+        if slot.is_none() {
+            *slot = baseline.as_ref().map(Baseline::hash);
         }
         match *slot {
             Some(want) if want == now => Compared::Equal(now, seq),
@@ -364,6 +407,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(None),
+        baseline: Mutex::new(Baseline::read(start, len)),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -382,7 +426,9 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     // What the layer leaves there to begin with is what the creation left:
     // a lock closed before the card copy is made (the title's forced reads)
     // is then judged against it, not taken for a CPU write.
-    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+    if rb.baseline.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+    }
     let end = start + len;
     let mut map = objects_mut();
     let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
@@ -398,6 +444,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     add(MADE + usize::from(coherent), 1);
     add(MADE_BYTES + usize::from(coherent), len as u64);
     tracing::debug!(
+        baseline_bytes = BASELINE_BYTES.load(Relaxed),
         start = format_args!("{start:#x}"),
         len,
         heap = if coherent { "coherent" } else { "write-combined" },
@@ -472,7 +519,15 @@ fn subtract_write(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
 
 #[cfg(test)]
 mod write_range_tests {
-    use super::{subtract_write, UploadOrder};
+    use super::{subtract_write, Baseline, UploadOrder};
+
+    #[test]
+    fn exact_reference_changes_only_the_declared_interval() {
+        let mut b = Baseline::from_bytes(&[1, 2, 3, 4]).unwrap();
+        b.0[1..3].copy_from_slice(&[8, 9]);
+        assert_eq!(b.hash(), *blake3::hash(&[1, 8, 9, 4]).as_bytes());
+        assert_ne!(b.hash(), *blake3::hash(&[0, 8, 9, 0]).as_bytes());
+    }
 
     #[test]
     fn staged_upload_protects_older_but_not_newer_copies() {
@@ -770,19 +825,36 @@ pub(crate) fn land(backs: Vec<Back>) {
             continue;
         }
         rb.begin_land();
+        let mut baseline = rb.baseline.lock().unwrap_or_else(|e| e.into_inner());
+        let mut full_hash = None;
         for &(from, to) in ranges.iter() {
             let at = rb.start + from;
             let len = to - from;
-            crate::watch::our_write(at, len, || {
-                // SAFETY: this interval lies in the mapped range and was copied by the GPU.
-                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
+            // SAFETY: this interval lies in the mapped GPU readback.
+            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(from), len) };
+            let written = crate::watch::our_write(at, len, || {
+                crate::host::write_mapped(at as *mut u8, bytes.as_ptr(), len)
             });
+            if written {
+                if let Some(b) = baseline.as_mut() {
+                    b.0[from..to].copy_from_slice(bytes);
+                } else if from == 0 && to == rb.len {
+                    *baseline = Baseline::from_bytes(bytes);
+                    if baseline.is_none() { full_hash = Some(*blake3::hash(bytes).as_bytes()); }
+                }
+            } else {
+                // A failed/partial guest write cannot establish an exact reference.
+                *baseline = None;
+                full_hash = None;
+            }
         }
         // SAFETY: mapped above; nothing written.
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
-        // The whole object as the layer leaves it: what a lock's close and
-        // the check compare title memory with.
-        rb.finish_land(title_hash(rb));
+        // Never bless unrelated CPU changes by hashing all guest memory
+        // after a partial landing. The exact reference is updated only
+        // with bytes that actually landed.
+        rb.finish_land(full_hash);
+        drop(baseline);
         rb.landed_sent.store(back.frame + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
@@ -797,14 +869,30 @@ pub(crate) fn land(backs: Vec<Back>) {
 pub(crate) fn stage_upload(rb: &Readback, at: usize, into: &mut [u8]) -> u64 {
     let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
     let end = at + into.len();
-    // Keep the whole-title hash for the implicit CPU writes made even
-    // under mode-1 read locks. Only the declared interval goes to VRAM.
-    let mut beside = vec![0u8; rb.len];
-    if !crate::host::read_title(rb.start as *const u8, &mut beside) {
-        beside.fill(0);
+    // Read exactly the declared interval. The reference is updated with
+    // those bytes only; defer whole-object hashing until a read-lock check.
+    thread_local! {
+        static UPLOAD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    into.copy_from_slice(&beside[at..end]);
-    rb.finish_upload(*blake3::hash(&beside).as_bytes());
+    UPLOAD.with(|scratch| {
+        let mut bytes = scratch.borrow_mut();
+        bytes.resize(into.len(), 0);
+        if !crate::host::read_title((rb.start + at) as *const u8, &mut bytes) {
+            bytes.fill(0);
+        }
+        into.copy_from_slice(&bytes);
+        let mut baseline = rb.baseline.lock().unwrap_or_else(|e| e.into_inner());
+        let mut hash = None;
+        if let Some(b) = baseline.as_mut() {
+            b.0[at..end].copy_from_slice(&bytes);
+        } else if at == 0 && end == rb.len {
+            *baseline = Baseline::from_bytes(&bytes);
+            if baseline.is_none() { hash = Some(*blake3::hash(&bytes).as_bytes()); }
+        }
+        // No exact reference and a partial upload: keep the hash unknown,
+        // never treat unuploaded bytes as synchronized.
+        rb.finish_upload_hash(hash);
+    });
     order.stage(at, end)
 }
 
