@@ -2144,6 +2144,13 @@ impl Shadow {
 
     pub(crate) fn backing(&self) -> u64 { self.backing }
 
+    /// An old descriptor must not be reused for a new command after discard
+    /// or after the allocation has left the uploaded class.
+    pub(crate) fn superseded(&self) -> bool {
+        self.discarded.load(Ordering::Acquire)
+            || self.uploaded.as_ref().is_some_and(|o| !o.in_class() || o.generation() != self.uploaded_generation)
+    }
+
     /// Whether the memory is the GPU's (`crate::regions::owned`): the
     /// copy is the only holder of its bytes, in the card's memory. Not a
     /// buffer object's copy ([`Shadow::uploaded_copy`]) nor the fed heap
