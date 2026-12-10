@@ -132,6 +132,7 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    uploaded_generation: u64,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -1882,7 +1883,7 @@ impl Shadow {
         self.used_again();
         if let Some(object) = &self.uploaded
             && object.lock_open()
-            && list.note_open_use(object)
+            && list.note_open_use(object, self.uploaded_generation)
         {
             #[cfg(feature = "diagnostics")]
             crate::bufobj::rings::used(object, address, len, len.min(self.start + self.len - address), ask.who_words());
@@ -1954,7 +1955,7 @@ impl Shadow {
         // noted (the open-lock count), and the first use of each list said
         // to the open-lock diagnostic of the two watched rings.
         if let Some(object) = &self.uploaded {
-            if object.lock_open() && list.note_open_use(object) {
+            if object.lock_open() && list.note_open_use(object, self.uploaded_generation) {
                 #[cfg(feature = "diagnostics")]
                 crate::bufobj::rings::used(object, address, asked, len, ask.who_words());
             }
@@ -2038,6 +2039,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            uploaded_generation: 0,
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2263,7 +2265,7 @@ impl Shadow {
     /// [`Shadow::owned_copy`]'s, a buffer in the card's memory of the
     /// object's size on 64 KiB, made zeroed, that no CPU maps; counted
     /// apart from the copies of memory the GPU owns.
-    fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
+    fn uploaded_copy(object: Arc<crate::bufobj::Object>, generation: u64) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
         let buffer = host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?;
@@ -2274,6 +2276,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.uploaded = Some(object);
+        shadow.uploaded_generation = generation;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -3770,13 +3773,40 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
 }
 
 pub(crate) fn object_written_range(object: &Arc<crate::bufobj::Object>, range: Option<(usize, usize)>) -> crate::bufobj::Closed {
+    object_written_generation(object, object.generation(), range)
+}
+
+/// Full discard starts a new GPU generation. The old allocation is kept
+/// by recorded lists and pending uploads; the next lookup allocates and
+/// initializes the replacement. No allocation or GPU wait on the lock path.
+pub(crate) fn discard_object(object: &Arc<crate::bufobj::Object>, address: usize, len: usize) {
+    if !object.can_discard(address, len) { return; }
+    let start = object.start as u64;
+    let old = {
+        let mut map = buffers_mut();
+        let Some((_, entry)) = map.range_mut((start, 0)..=(start, usize::MAX))
+            .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object))) else { return };
+        if !object.can_discard(address, len)
+            || !entry.shadow.as_ref().is_some_and(|s| s.uploaded.is_some()) {
+            return;
+        }
+        object.advance_generation();
+        crate::descriptor::stage::changed(start, entry.end);
+        entry.shadow.take()
+    };
+    if let Some(old) = old {
+        crate::host::retire(old);
+    }
+}
+
+pub(crate) fn object_written_generation(object: &Arc<crate::bufobj::Object>, generation: u64, range: Option<(usize, usize)>) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
         map.range((start, 0)..=(start, usize::MAX))
             .find(|(_, e)| e.object.as_ref().is_some_and(|o| Arc::ptr_eq(o, object)))
             .and_then(|(_, e)| e.shadow.clone())
-            .filter(|s| s.uploaded.is_some())
+            .filter(|s| s.uploaded.is_some() && s.uploaded_generation == generation)
     };
     match shadow {
         Some(shadow) => {
@@ -4595,6 +4625,7 @@ struct Seen {
     taken: bool,
     object: Option<Arc<crate::bufobj::Object>>,
     in_class: bool,
+    generation: u64,
 }
 
 impl Seen {
@@ -4604,6 +4635,7 @@ impl Seen {
             taken: entry.taken,
             object: entry.object.clone(),
             in_class: entry.object.as_ref().is_some_and(|o| o.in_class()),
+            generation: entry.object.as_ref().map_or(0, |o| o.generation()),
         }
     }
 
@@ -4612,7 +4644,7 @@ impl Seen {
             && entry.taken == self.taken
             && match (&entry.object, &self.object) {
                 (None, None) => true,
-                (Some(now), Some(then)) => Arc::ptr_eq(now, then) && now.in_class() == self.in_class,
+                (Some(now), Some(then)) => Arc::ptr_eq(now, then) && now.in_class() == self.in_class && now.generation() == self.generation,
                 _ => false,
             }
     }
@@ -4709,7 +4741,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let bytes = seen.end - key.0;
         // Made with no lock held.
         let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object)?),
+            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, seen.generation)?),
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
