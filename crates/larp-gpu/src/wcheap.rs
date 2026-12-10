@@ -364,6 +364,20 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     if taken { Registered::Taken(c.initial_data) } else { Registered::Mirrored }
 }
 
+/// An API view can be created before gbuf_create_resource returns and
+/// publishes its object in the global registry. Consult that thread's
+/// provisional object as well when a GPU-write destination is declared.
+pub(crate) fn destination_during_creation(at: usize, len: usize) {
+    if len == 0 { return; }
+    let end = at.saturating_add(len);
+    let object = OBJECT.with(|o| o.borrow().clone());
+    if let Some(object) = object {
+        if at < object.start.saturating_add(object.len) && object.start < end {
+            object.leave(crate::bufobj::Leave::CopyDest);
+        }
+    }
+}
+
 /// At the return of a creation that allocated `resource`'s memory: the
 /// object of `crate::bufobj`'s class, if the creation made one,
 /// goes into its registry at the start its registration gave (registered
