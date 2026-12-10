@@ -503,7 +503,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .as_ref()
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
-                let ranges = std::mem::take(&mut *dirty);
+                let ranges = joined(std::mem::take(&mut *dirty));
                 let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                 sent.retain(|s| s.2 > fetched);
                 sent.extend(ranges.iter().map(|&(a, b)| (a, b, sent_as)));
@@ -511,7 +511,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             })
             .unwrap_or_default();
         if !ranges.is_empty() {
-            out.push((shadow, joined(ranges)));
+            out.push((shadow, ranges));
         }
         true
     });
@@ -521,14 +521,19 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
 /// Ranges in order, those that overlap or touch as one.
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut used = 0;
+    for i in 0..ranges.len() {
+        let (from, to) = ranges[i];
+        if used != 0 && from <= ranges[used - 1].1 {
+            let last = &mut ranges[used - 1];
+            last.1 = last.1.max(to);
+        } else {
+            ranges[used] = (from, to);
+            used += 1;
         }
     }
-    out
+    ranges.truncate(used);
+    ranges
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -3488,11 +3493,14 @@ impl Shadow {
                 .filter(|&(a, b)| a < at + n && b > at)
                 .collect()
         };
+        let parts = outside(at, at + n, skip);
+        // All fetched bytes are older than pending CPU writes: no merge
+        // or title-memory read is needed.
+        if parts.is_empty() { return 0; }
         title.clear();
         title.resize(n, 0);
         let mapped = crate::host::read_into((start + at) as *const u8, title);
         let mut runs = Vec::new();
-        let parts = outside(at, at + n, skip);
         for &(a, b) in &parts {
             let (a, b) = (a - at, b - at);
             merge_piece(&gpu[a..b], &held[a..b], &mut title[a..b], a, &mut runs);
@@ -4079,6 +4087,7 @@ fn first_sends(
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     let mut made: Option<crate::staging::Made> = None;
+    let mut allocation_failed = false;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         match sends.staging.cut_from(shadow.len, &mut made) {
@@ -4091,16 +4100,23 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
             Err(want) => {
                 drop(sends);
                 drop(made.take());
+                // Retry the arena lookup once after the driver's failure:
+                // another submission may have completed in the meantime.
+                if allocation_failed { required_upload_failed(shadow, shadow.len); }
                 match make_owned_upload(want) {
                     Some(m) => made = Some(m),
-                    None => {
-                        no_upload(shadow);
-                        return;
-                    }
+                    None => allocation_failed = true,
                 }
             }
         }
     }
+}
+
+/// Called outside the upload lock. Do not silently drop a required write
+/// to an already published GPU backing when recovery cannot allocate RAM.
+fn required_upload_failed(shadow: &Shadow, len: u64) -> ! {
+    no_upload(shadow);
+    crate::host::fail(format_args!("required CPU upload exhausted staging: {:#x}, {} bytes", shadow.start, len))
 }
 
 /// No upload memory could be made for the copy `shadow`'s upload: its bytes
