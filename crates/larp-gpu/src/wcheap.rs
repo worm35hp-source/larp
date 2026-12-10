@@ -399,6 +399,10 @@ fn object_created(resource: &Resource) -> bool {
         }
         None => None,
     };
+    #[cfg(feature = "diagnostics")]
+    if c.registered.is_none() {
+        observe_placement(&c, resource.len, false, false);
+    }
     // Diagnostics: the creation, with what became of it.
     #[cfg(feature = "diagnostics")]
     if crate::regions::in_wc_heap(resource.memory, 0) || crate::regions::in_coherent(resource.memory, 0) {
@@ -421,6 +425,29 @@ fn object_created(resource: &Resource) -> bool {
     object.is_some_and(|o| o.start == resource.memory)
 }
 
+/// Compare the predicted access class with the actual placement, including
+/// resources that do not register an API buffer during creation.
+#[cfg(feature = "diagnostics")]
+fn observe_placement(c: &Creating, len: usize, taken: bool, api: bool) {
+    static COUNTS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    static BYTES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    let attrs = Attributes::new(class_bind(c), c.mem_flags);
+    let (class, placement) = if c.readback && taken { (3, "readback") }
+        else if taken { (2, "taken") }
+        else if c.decided.is_some_and(|d| d.is_ok()) { (1, "uploaded") }
+        else { (0, "mirrored_or_unregistered") };
+    let index = (usize::from(attrs.gpu_kind()) * 4 + usize::from(attrs.cpu_kind())) * 4 + class;
+    let count = COUNTS[index].fetch_add(1, Relaxed).wrapping_add(1);
+    let bytes = BYTES[index].fetch_add(len as u64, Relaxed).wrapping_add(len as u64);
+    if count.is_power_of_two() {
+        tracing::debug!(cpu_kind = attrs.cpu_kind(), gpu_kind = attrs.gpu_kind(),
+            access = ?attrs.access(), placement, api, bind = c.bind,
+            effective_bind = attrs.bind, flags = attrs.flags, ring = c.ring,
+            allocates = c.allocates, initial_data = c.initial_data,
+            verdict = ?c.decided, count, bytes, "RAGE allocation placement");
+    }
+}
+
 /// `gbuf_create_resource` returned (`ok`: it succeeded) on this thread: a
 /// take inside a creation that failed is given back.
 pub fn create_ended(ok: bool) {
@@ -428,27 +455,9 @@ pub fn create_ended(ok: bool) {
     // release takes its entry out.
     OBJECT.with(|o| o.borrow_mut().take());
     let Some(c) = CREATING.with(Cell::take) else { return };
-    // Observe successful API registrations, including taken and mirrored
-    // resources which never reach bufobj::decide.
     #[cfg(feature = "diagnostics")]
-    if ok {
-        if let Some((_, len, taken)) = c.registered {
-            use std::sync::atomic::AtomicU64;
-            static COUNTS: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
-            static BYTES: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
-            let cpu_kind = usize::from(c.mem_flags & 3);
-            let gpu_kind = usize::from((c.mem_flags >> 3) & 3);
-            let index = (gpu_kind * 4 + cpu_kind) * 2 + usize::from(taken);
-            let bytes = BYTES[index].fetch_add(len as u64, Relaxed).wrapping_add(len as u64);
-            let count = COUNTS[index].fetch_add(1, Relaxed).wrapping_add(1);
-            if count.is_power_of_two() {
-                tracing::debug!(cpu_kind, gpu_kind, taken, bind = c.bind,
-                    mem_flags = c.mem_flags, allocates = c.allocates,
-                    initial_data = c.initial_data, ring = c.ring,
-                    readback = c.readback, count, bytes,
-                    "RAGE successful API resource registration");
-            }
-        }
+    if ok && let Some((_, len, taken)) = c.registered {
+        observe_placement(&c, len, taken, true);
     }
     if ok && let Some(Err(why)) = c.decided {
         crate::bufobj::left_out(why);
@@ -1038,7 +1047,7 @@ pub fn created(resource: Resource, initial_data: bool) {
     }
     // A taken ring member's bytes as its creation leaves them (diagnostics).
     #[cfg(feature = "diagnostics")]
-    if taken && ring {
+    if taken && ring && !CREATING.with(Cell::get).is_some_and(|c| c.readback) {
         check::now(resource.memory);
     }
     // Coherent taken buffers use the same lock/release registry but never
