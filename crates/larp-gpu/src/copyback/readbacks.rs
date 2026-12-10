@@ -391,6 +391,37 @@ impl Writes {
     }
 }
 
+/// Subtract a newer CPU write from a pending GPU landing.
+fn subtract_write(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    if from >= to { return; }
+    let mut remaining = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges.drain(..) {
+        if b <= from || a >= to {
+            remaining.push((a, b));
+        } else {
+            if a < from { remaining.push((a, from)); }
+            if to < b { remaining.push((to, b)); }
+        }
+    }
+    *ranges = remaining;
+}
+
+#[cfg(test)]
+mod write_range_tests {
+    use super::subtract_write;
+
+    #[test]
+    fn splits_landing() {
+        let mut ranges = vec![(0, 100), (120, 200)];
+        subtract_write(&mut ranges, 20, 40);
+        assert_eq!(ranges, vec![(0, 20), (40, 100), (120, 200)]);
+        subtract_write(&mut ranges, 80, 150);
+        assert_eq!(ranges, vec![(0, 20), (40, 80), (150, 200)]);
+        subtract_write(&mut ranges, 0, 200);
+        assert!(ranges.is_empty());
+    }
+}
+
 /// One object's ranges to copy behind a submission, sharing a read-back buffer.
 pub(super) struct Copy {
     rb: Arc<Readback>,
