@@ -4246,6 +4246,9 @@ pub(crate) fn discard_object(object: &Arc<crate::bufobj::Object>, address: usize
 }
 
 pub(crate) fn object_written_generation(object: &Arc<crate::bufobj::Object>, generation: u64, range: Option<(usize, usize)>) -> crate::bufobj::Closed {
+    if object.generation() != generation {
+        return crate::bufobj::Closed::NotSent;
+    }
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
@@ -4259,7 +4262,8 @@ pub(crate) fn object_written_generation(object: &Arc<crate::bufobj::Object>, gen
             let staged = if let Some((address, size)) = range { owned_upload_range(&shadow, address, size) } else { owned_upload(&shadow, Upload::Written) };
             if staged { crate::bufobj::Closed::Sent } else { crate::bufobj::Closed::NotSent }
         }
-        None => crate::bufobj::Closed::BeforeUse,
+        None if object.generation() == generation => crate::bufobj::Closed::BeforeUse,
+        None => crate::bufobj::Closed::NotSent,
     }
 }
 

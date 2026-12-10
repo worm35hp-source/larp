@@ -949,12 +949,14 @@ pub fn unlocking(lock: Lock) {
     if lock.mode != 1
         && let Some(object) = lock_object(&lock)
     {
-        let seen = crate::bufobj::lock_closing(&object);
-        let how = if seen && matches!(lock.mode, 4 | 5) {
+        // Keep the write window open through staging. A concurrent
+        // adaptive sweep must not classify it as rebuildable mid-close.
+        let how = if object.lock_open() && matches!(lock.mode, 4 | 5) {
             crate::shadow::object_written_range(&object, Some((lock.ptr, lock.size)))
         } else {
             crate::shadow::object_written(&object)
         };
+        crate::bufobj::lock_closing(&object);
         crate::bufobj::closed(&object, how);
         return;
     }

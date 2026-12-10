@@ -11338,7 +11338,10 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
-            for (object, generation) in used.iter().filter(|(o, g)| o.generation() == *g) {
+            // A completed close has already queued its bytes; reuploading
+            // the entire object here wastes bandwidth and can overwrite
+            // unrelated bytes after a partial NoOverwrite close.
+            for (object, generation) in used.iter().filter(|(o, g)| o.generation() == *g && o.lock_open()) {
                 if !sent_objects.insert((std::sync::Arc::as_ptr(object), *generation)) {
                     continue;
                 }

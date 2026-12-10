@@ -215,7 +215,7 @@ impl Object {
 
     /// Whether a write lock on it is open now.
     pub(crate) fn lock_open(&self) -> bool {
-        self.open.load(Relaxed) > 0
+        self.open.load(Acquire) > 0
     }
 
     /// Borrowed allocations may have untracked aliases. Never migrate
@@ -995,7 +995,7 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// A write lock (any mode but read) was opened on `object` (`tex_lock`
 /// returned true).
 pub(crate) fn lock_opened(object: &Object) {
-    object.open.fetch_add(1, Relaxed);
+    object.open.fetch_add(1, std::sync::atomic::Ordering::Release);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
     object.events.fetch_add(1, Relaxed);
     add(LOCKS, 1);
@@ -1015,7 +1015,8 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    // Publish completion only after the caller staged the CPU bytes.
+    let seen = object.open.fetch_update(std::sync::atomic::Ordering::AcqRel, Relaxed, |n| n.checked_sub(1)).is_ok();
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
