@@ -3552,6 +3552,9 @@ impl Shadow {
 
 struct Entry {
     end: u64,
+    /// Identity of this registration, even when its address is reused.
+    registration: u64,
+    readback: Option<Arc<crate::copyback::readbacks::Readback>>,
     shadow: Option<Arc<Shadow>>,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
     /// its copy is made in the card's memory, never from title memory.
@@ -3754,6 +3757,10 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         _ => None,
     };
     let uploaded = matches!(class, Registered::Uploaded(_));
+    let readback = if take.is_some() {
+        crate::copyback::readbacks::of(start as usize, len as usize)
+    } else { None };
+    static NEXT_REGISTRATION: AtomicU64 = AtomicU64::new(1);
     let mut stale: Vec<Arc<Shadow>> = Vec::new();
     // The end of an entry this one replaces under the same key, if longer:
     // its range is told changed too.
@@ -3797,8 +3804,9 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, shadow: None, taken, upload, object }) {
+        if let Some(old) = map.insert((start, resource), Entry { end, registration: NEXT_REGISTRATION.fetch_add(1, Ordering::Relaxed), readback, shadow: None, taken, upload, object }) {
             told = told.max(old.end);
+            stale.extend(old.shadow);
         }
         // The buffer answers for its range from now on (and the one it
         // replaced no more for its own). Told under the lock, as every
@@ -3902,15 +3910,18 @@ pub(crate) fn taken_written(start: u64) -> Option<bool> {
 /// found at a lock's close: the whole object goes up from title memory to
 /// its copy ahead of the next submission, or when the copy is made if it is
 /// not yet. True if it went up now.
-pub(crate) fn readback_written(start: u64) -> bool {
+pub(crate) fn readback_written(rb: &crate::copyback::readbacks::Readback) -> bool {
+    let start = rb.start as u64;
     let shadow = {
         let mut map = buffers_mut();
-        let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
+        let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e)
+            .find(|e| e.taken && e.readback.as_deref().is_some_and(|r| std::ptr::eq(r, rb))) else {
             return false;
         };
         match &entry.shadow {
-            Some(shadow) if shadow.readback.is_some() => shadow.clone(),
-            _ => {
+            Some(shadow) if shadow.readback.as_deref().is_some_and(|r| std::ptr::eq(r, rb)) => shadow.clone(),
+            Some(_) => return false,
+            None => {
                 entry.upload = true;
                 return false;
             }
@@ -4604,6 +4615,7 @@ enum Plan {
 /// the copy made is stored only in an entry that is still so.
 struct Seen {
     end: u64,
+    registration: u64,
     taken: bool,
     object: Option<Arc<crate::bufobj::Object>>,
     in_class: bool,
@@ -4613,6 +4625,7 @@ impl Seen {
     fn of(entry: &Entry) -> Seen {
         Seen {
             end: entry.end,
+            registration: entry.registration,
             taken: entry.taken,
             object: entry.object.clone(),
             in_class: entry.object.as_ref().is_some_and(|o| o.in_class()),
@@ -4620,7 +4633,8 @@ impl Seen {
     }
 
     fn holds(&self, entry: &Entry) -> bool {
-        entry.end == self.end
+        entry.registration == self.registration
+            && entry.end == self.end
             && entry.taken == self.taken
             && match (&entry.object, &self.object) {
                 (None, None) => true,
@@ -4753,6 +4767,13 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 lost(copy);
                 note_small(&shadow);
                 return Some(shadow);
+            }
+            // Never install a copy belonging to a replaced readback object.
+            if entry.taken && (!copy.taken
+                || entry.readback.as_deref().map(|r| r as *const _) != copy.readback.as_deref().map(|r| r as *const _)) {
+                drop(map);
+                lost(copy);
+                return None;
             }
             // A taken buffer whose title memory holds bytes the CPU wrote
             // (read here: a close may have said so since the plan) and a

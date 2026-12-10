@@ -709,7 +709,7 @@ pub(crate) fn closing(rb: &Readback) {
     if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
         add(CPU_WRITES_IN_AIR, 1);
     }
-    if !crate::shadow::readback_written(rb.start as u64) {
+    if !crate::shadow::readback_written(rb) {
         add(CPU_WRITES_NO_COPY, 1);
     }
 }
