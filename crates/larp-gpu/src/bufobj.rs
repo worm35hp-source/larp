@@ -769,6 +769,24 @@ fn meeting(map: &BTreeMap<usize, Arc<Object>>, at: usize, end: usize) -> impl It
 /// with these bind flags and mem_flags: the heap it lies in, or why it is
 /// left out.
 pub(crate) fn decide(bind: u16, mem_flags: u16, start: usize, len: usize) -> Result<Heap, Out> {
+    // RAGE passes these two fields independently to xmem_alloc_gpu_memory.
+    // Record the raw combination, not an assumed CPU/GPU ownership class.
+    // Diagnostics only: normal builds keep the existing placement policy.
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::AtomicU64;
+        static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+        static BYTES: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+        let cpu_kind = usize::from(mem_flags & 3);
+        let gpu_kind = usize::from((mem_flags >> 3) & 3);
+        let index = gpu_kind * 4 + cpu_kind;
+        let bytes = BYTES[index].fetch_add(len as u64, Relaxed).wrapping_add(len as u64);
+        let count = COUNTS[index].fetch_add(1, Relaxed).wrapping_add(1);
+        if count.is_power_of_two() {
+            tracing::debug!(cpu_kind, gpu_kind, bind, mem_flags, count, bytes,
+                "RAGE buffer allocation attribute sample");
+        }
+    }
     if bind & 0x80 != 0 || bind == 0x104 || bind == 0x108 {
         return Err(Out::GpuWrite);
     }
