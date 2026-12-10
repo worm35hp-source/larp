@@ -218,6 +218,12 @@ impl Object {
         self.open.load(Relaxed) > 0
     }
 
+    /// Borrowed allocations may have untracked aliases. Never migrate
+    /// their physical backing using only this object's access history.
+    pub(crate) fn rebuildable(&self) -> bool {
+        !self.borrowed && !self.lock_open()
+    }
+
     pub(crate) fn ram_placement(&self) -> bool {
         self.left.load(Acquire) == Leave::RamPlacement as u8
     }
