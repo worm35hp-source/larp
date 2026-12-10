@@ -318,6 +318,8 @@
     "setting.motion_blur_scale.about": "Сила размытия в движении (множитель длины, по умолчанию 1).",
     "setting.motion_blur_scale.label": "Сила размытия",
     "setting.nvapi_cvv.about": "Опциональная память NVAPI CPU-Visible VRAM для NVIDIA с ReBAR (> 256 МиБ), если недоступен D3D12 GPU_UPLOAD (RTX 20 или Win 10). Применяется при следующем запуске.",
+  "setting.coherent_taken.label": "Управление coherent-памятью со стороны GPU (эксперимент)",
+  "setting.coherent_taken.about": "Передача подходящих буферов coherent heap под управление GPU. Может уменьшить копирование, но возможны ошибки изображения и вылеты. По умолчанию выключено. Требуется перезапуск.",
     "setting.nvapi_cvv.label": "NVAPI CPU-Visible VRAM",
     "setting.object_detail_distance.about": "Масштаб дальности детализации объектов.",
     "setting.object_detail_distance.label": "Дальность объектов",
