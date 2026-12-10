@@ -3763,6 +3763,12 @@ impl State {
     /// copy back cover all that is left of the title's buffer.
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+        // Root UAVs have no resource creation flags of their own. Demote
+        // a CPU-uploaded object before resolving the backing, including
+        // read-only UAVs that could be reused by a later writing shader.
+        if let Some(a) = address {
+            crate::bufobj::destination(a as usize, 1);
+        }
         let find = |a: u64| {
             let s = crate::descriptor::host::find_in_list(a, 1)?;
             let flags = s.host_shape().1;
