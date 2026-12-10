@@ -323,6 +323,8 @@
         "setting.nvapi_cvv.about": "Opt-in NVIDIA NVAPI CPU-visible VRAM for NVIDIA GPUs with Resizable BAR / expanded BAR1 (> 256 MiB) when D3D12 GPU_UPLOAD is unavailable (e.g. RTX 20 Turing or Windows 10 / pre-24H2 RTX 30/40/50). Off by default; takes effect on next start.",
   "setting.coherent_taken.label": "Coherent GPU ownership (experimental)",
   "setting.coherent_taken.about": "Experimental GPU ownership for known GPU-write rings in the coherent heap (cpu_kind 2/3), with no expected CPU reads. Other allocations keep their normal placement. May reduce copying; can cause corruption or crashes. Off by default. Restart required.",
+  "setting.strict_indirect_writes.label": "Strict indirect GPU writes",
+  "setting.strict_indirect_writes.about": "Preserve writes through raw GPU addresses, including idle numbered buffers. On by default; may be slower. Off uses the former heuristic and can miss GPU writes. Restart required.",
         "setting.nvapi_cvv.label": "NVAPI CPU-Visible VRAM (CVV)",
         "setting.object_detail_distance.about": "Distance scale of object detail.",
         "setting.object_detail_distance.label": "Object detail distance",
