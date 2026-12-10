@@ -155,12 +155,16 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
 fn look_with<T>(read: impl FnOnce(Option<Figures>, u64) -> T) -> T {
+    look_with_refresh(false, read)
+}
+
+fn look_with_refresh<T>(refresh: bool, read: impl FnOnce(Option<Figures>, u64) -> T) -> T {
     let host = crate::host::host_if_initialized();
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Keep sample refresh and reservation admission in the same epoch.
+    // Do not cache an absent host; still serialize budget reservations.
     let Some(host) = host else { return read(None, 0) };
-    if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
+    if !refresh && l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
         return read(l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
@@ -189,10 +193,282 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// The native cache policy sees the same conservative estimate as the
+/// adaptive sweep. Keep the original estimate when the feature is off.
+pub(crate) fn figures_for_trim() -> Option<Figures> {
+    look_with(|f, heaps| f.map(|mut f| {
+        if adaptive_buffers() { f.used = effective_used(f, heaps); }
+        f
+    }))
+}
+
 /// Last available sample for logging. Calling look here could refresh the
 /// budget and reset the allocation counters just to produce a report.
 pub(crate) fn last_figures() -> Option<Figures> {
     LOOK.try_lock().ok()?.figures
+}
+
+/// Experimental, reversible placement of idle registered buffer copies.
+static ADAPTIVE_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn ask_adaptive_buffers(enabled: bool) {
+    ADAPTIVE_BUFFERS.store(enabled, Relaxed);
+}
+
+pub(crate) fn adaptive_buffers() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("LARP_ADAPTIVE_BUFFERS").ok()
+        .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        })).unwrap_or_else(|| ADAPTIVE_BUFFERS.load(Relaxed))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BufferPressure { Trim(u64), Hold, Grow(u64) }
+
+/// Hysteresis: reserve room for texture streaming, and require a wider
+/// margin before moving a hot RAM buffer back onto the card.
+fn buffer_pressure(f: Figures, used: u64) -> BufferPressure {
+    match buffer_pressure_at(used, f.target(), f.reserve()) {
+        BufferPressure::Grow(n) => {
+            // A promotion must fit the same limit as the eventual allocation.
+            let room = placement_ceiling(f).saturating_sub(used);
+            if room == 0 { BufferPressure::Hold } else { BufferPressure::Grow(n.min(room)) }
+        }
+        pressure => pressure,
+    }
+}
+
+fn placement_ceiling(f: Figures) -> u64 {
+    // Preserve the original streaming headroom; adaptive placement must
+    // never use a looser ceiling than the normal allocation path.
+    (f.budget / 10 * 8).min(f.target().saturating_sub(f.reserve()))
+}
+
+// Called while LOOK is held: the sample and placement reservations belong
+// to one epoch. Texture heap growth since that sample is not free capacity.
+fn effective_used(f: Figures, heaps_at_look: u64) -> u64 {
+    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(heaps_at_look));
+    f.used.saturating_add(grown)
+        .saturating_add(PLACED_SINCE.load(Relaxed))
+        .saturating_add(PLACING.load(Relaxed))
+        .saturating_add(GROWING.load(Relaxed))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u64)]
+enum Phase { Normal, CacheTrim, WaitRelease, BufferEvict, Recovery }
+
+impl Phase {
+    fn blocks_placement(self) -> bool {
+        matches!(self, Self::CacheTrim | Self::WaitRelease | Self::BufferEvict)
+    }
+}
+
+#[derive(Debug)]
+struct Coordinator {
+    phase: Phase,
+    high_ticks: u8,
+    low_ticks: u8,
+    waited_pending: bool,
+}
+
+impl Coordinator {
+    const fn new() -> Self {
+        Self { phase: Phase::Normal, high_ticks: 0, low_ticks: 0, waited_pending: false }
+    }
+
+    fn step(&mut self, pressure: BufferPressure, pending: bool, emergency: bool) -> BufferPressure {
+        match pressure {
+            BufferPressure::Trim(n) => {
+                self.low_ticks = 0;
+                self.high_ticks = self.high_ticks.saturating_add(1);
+                // The first sweep is for native cache cleanup. On the next
+                // sweep, take a new budget sample. Give deferred drops one
+                // more sweep to settle, but never wait indefinitely.
+                if self.high_ticks == 1 && !emergency {
+                    self.phase = Phase::CacheTrim;
+                    BufferPressure::Hold
+                } else if pending && !self.waited_pending && !emergency {
+                    self.waited_pending = true;
+                    self.phase = Phase::WaitRelease;
+                    BufferPressure::Hold
+                } else {
+                    // A newly retired batch gets a chance to settle too.
+                    // Persistent pressure still makes progress every other
+                    // sweep; emergency pressure bypasses the grace.
+                    self.waited_pending = false;
+                    self.phase = Phase::BufferEvict;
+                    BufferPressure::Trim(n)
+                }
+            }
+            BufferPressure::Hold => {
+                self.high_ticks = 0;
+                self.low_ticks = 0;
+                self.waited_pending = false;
+                self.phase = if pending { Phase::WaitRelease } else { Phase::Normal };
+                BufferPressure::Hold
+            }
+            BufferPressure::Grow(n) => {
+                self.high_ticks = 0;
+                self.waited_pending = false;
+                if pending {
+                    self.low_ticks = 0;
+                    self.phase = Phase::WaitRelease;
+                    return BufferPressure::Hold;
+                }
+                self.low_ticks = self.low_ticks.saturating_add(1);
+                self.phase = Phase::Recovery;
+                // Require two consecutive low-pressure sweeps before
+                // scheduling a rebuild on the card.
+                if self.low_ticks >= 2 { BufferPressure::Grow(n) } else { BufferPressure::Hold }
+            }
+        }
+    }
+}
+
+static COORDINATOR: Mutex<Coordinator> = Mutex::new(Coordinator::new());
+static PHASE: AtomicU64 = AtomicU64::new(Phase::Normal as u64);
+static RELEASE_PENDING: AtomicU64 = AtomicU64::new(0);
+static RELEASE_COMPLETED: AtomicU64 = AtomicU64::new(0);
+
+/// A token is held *after* the resource in the retirement tuple, so it
+/// completes only after Drop, including the deferred reaper path. These
+/// are estimates of backing bytes, not credit to spend on new allocations.
+pub(crate) struct ReleaseCredit(u64);
+impl Drop for ReleaseCredit {
+    fn drop(&mut self) {
+        RELEASE_COMPLETED.fetch_add(self.0, Relaxed);
+        RELEASE_PENDING.fetch_sub(self.0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn track_release(bytes: u64) -> ReleaseCredit {
+    RELEASE_PENDING.fetch_add(bytes, Relaxed);
+    ReleaseCredit(bytes)
+}
+
+fn phase() -> Phase {
+    match PHASE.load(std::sync::atomic::Ordering::Acquire) {
+        1 => Phase::CacheTrim,
+        2 => Phase::WaitRelease,
+        3 => Phase::BufferEvict,
+        4 => Phase::Recovery,
+        _ => Phase::Normal,
+    }
+}
+
+/// Called once per native sweep, after the ordinary caches were offered a
+/// chance to trim. Mip drops may free space inside a heap rather than VRAM;
+/// never subtract pending or dropped bytes from the DXGI usage sample.
+pub(crate) fn coordinated_pressure(mip_pending: Option<u64>) -> BufferPressure {
+    let mut ctl = COORDINATOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !adaptive_buffers() {
+        *ctl = Coordinator::new();
+        PHASE.store(Phase::Normal as u64, std::sync::atomic::Ordering::Release);
+        return BufferPressure::Hold;
+    }
+    // A native sweep may have dropped resources after the last cached
+    // DXGI sample. Refresh once here, not on each resource allocation.
+    look_with_refresh(true, |f, heaps| {
+        let Some(f) = f else {
+            *ctl = Coordinator::new();
+            PHASE.store(Phase::Normal as u64, std::sync::atomic::Ordering::Release);
+            return BufferPressure::Hold;
+        };
+        let used = effective_used(f, heaps);
+        let pending = mip_pending.is_none_or(|n| n != 0)
+            || RELEASE_PENDING.load(std::sync::atomic::Ordering::Acquire) != 0;
+        // Only bypass the normal grace interval if the actual budget is
+        // exhausted, not merely when the softer texture reserve is touched.
+        let decision = ctl.step(buffer_pressure(f, used), pending, used >= f.budget);
+        PHASE.store(ctl.phase as u64, std::sync::atomic::Ordering::Release);
+        decision
+    })
+}
+
+fn buffer_pressure_at(used: u64, target: u64, reserve: u64) -> BufferPressure {
+    let high = target.saturating_sub(reserve);
+    let low = high.saturating_sub(reserve).saturating_sub(128 << 20);
+    if used > high {
+        BufferPressure::Trim(used - high)
+    } else if used < low {
+        BufferPressure::Grow(low - used)
+    } else {
+        BufferPressure::Hold
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::*;
+    #[test]
+    fn admission_never_wraps_or_spends_unavailable_capacity() {
+        assert!(fits(100, 28, 128));
+        assert!(!fits(100, 29, 128));
+        assert!(!fits(129, 0, 128));
+        assert!(!fits(u64::MAX - 1, 2, u64::MAX));
+    }
+
+    #[test]
+    fn cache_gets_first_chance_and_pending_release_has_a_bound() {
+        let mut ctl = Coordinator::new();
+        let trim = BufferPressure::Trim(256 << 20);
+        assert_eq!(ctl.step(trim, false, false), BufferPressure::Hold);
+        assert_eq!(ctl.phase, Phase::CacheTrim);
+        assert_eq!(ctl.step(trim, true, false), BufferPressure::Hold);
+        assert_eq!(ctl.phase, Phase::WaitRelease);
+        assert_eq!(ctl.step(trim, true, false), trim);
+        assert_eq!(ctl.phase, Phase::BufferEvict);
+        assert_eq!(ctl.step(trim, true, false), BufferPressure::Hold);
+        assert_eq!(ctl.step(trim, true, false), trim);
+    }
+
+    #[test]
+    fn native_cleanup_can_avoid_adaptive_eviction() {
+        let mut ctl = Coordinator::new();
+        assert_eq!(ctl.step(BufferPressure::Trim(1), false, false), BufferPressure::Hold);
+        assert_eq!(ctl.step(BufferPressure::Hold, false, false), BufferPressure::Hold);
+        assert_eq!(ctl.phase, Phase::Normal);
+    }
+
+    #[test]
+    fn recovery_needs_two_samples_and_no_pending_release() {
+        let mut ctl = Coordinator::new();
+        let grow = BufferPressure::Grow(128 << 20);
+        assert_eq!(ctl.step(grow, false, false), BufferPressure::Hold);
+        assert_eq!(ctl.step(grow, true, false), BufferPressure::Hold);
+        assert!(ctl.phase.blocks_placement());
+        assert_eq!(ctl.step(grow, false, false), BufferPressure::Hold);
+        assert_eq!(ctl.step(grow, false, false), grow);
+        assert!(!ctl.phase.blocks_placement());
+    }
+
+    #[test]
+    fn emergency_does_not_wait_for_pending_release() {
+        let mut ctl = Coordinator::new();
+        let trim = BufferPressure::Trim(256 << 20);
+        assert_eq!(ctl.step(trim, true, true), trim);
+        assert!(ctl.phase.blocks_placement());
+    }
+
+    #[test]
+    fn promotion_cannot_exceed_normal_placement_ceiling() {
+        let f = Figures { budget: 16 << 30, system: 16 << 30, used: 0 };
+        let limit = placement_ceiling(f);
+        assert_eq!(buffer_pressure(f, limit), BufferPressure::Hold);
+        assert_eq!(buffer_pressure(f, limit - 1), BufferPressure::Grow(1));
+    }
+
+    #[test]
+    fn hysteresis_keeps_middle_band_stable() {
+        let mib = 1u64 << 20;
+        assert_eq!(buffer_pressure_at(7500*mib, 7680*mib, 512*mib), BufferPressure::Trim(332*mib));
+        assert_eq!(buffer_pressure_at(7000*mib, 7680*mib, 512*mib), BufferPressure::Hold);
+        assert_eq!(buffer_pressure_at(6200*mib, 7680*mib, 512*mib), BufferPressure::Grow(328*mib));
+    }
 }
 
 /// The texture detail the player asked for (`larp_game` `settings.rs`
@@ -243,35 +519,29 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn reserve_growth(bytes: u64) -> Option<GrowthReservation> {
-    look_with(|f, heaps| {
+    look_with(|f, at_look| {
+        // The tested ReBAR placement policy accounts for concurrent
+        // texture growth even with adaptive eviction switched off.
         if let Some(f) = f {
-            if !fits(effective_used(f, heaps), bytes, f.target()) { return None; }
+            if !fits(effective_used(f, at_look), bytes, f.target()) { return None; }
         }
-        GROWING.fetch_add(bytes, Relaxed);
+        if bytes != 0 {
+            GROWING.fetch_add(bytes, Relaxed);
+        }
         Some(GrowthReservation(bytes))
     })
 }
 
-/// The heap creation runs outside LOOK. On completion, its actual heap
-/// bytes are visible via texheap::bytes; release the temporary reservation.
+/// The D3D12MA call runs outside LOOK. Its allocated heap is subsequently
+/// visible in texheap::bytes; never carry its reservation as extra usage.
 pub(crate) struct GrowthReservation(u64);
 impl Drop for GrowthReservation {
     fn drop(&mut self) {
+        // A zero-size reservation has no accounting to release.
+        if self.0 == 0 { return; }
         let _look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         GROWING.fetch_sub(self.0, Relaxed);
     }
-}
-
-fn effective_used(f: Figures, heaps_at_look: u64) -> u64 {
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(heaps_at_look));
-    f.used.saturating_add(grown)
-        .saturating_add(PLACED_SINCE.load(Relaxed))
-        .saturating_add(PLACING.load(Relaxed))
-        .saturating_add(GROWING.load(Relaxed))
-}
-
-fn fits(used: u64, bytes: u64, limit: u64) -> bool {
-    used <= limit && bytes <= limit - used
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -282,16 +552,29 @@ fn fits(used: u64, bytes: u64, limit: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn reserve_placement(bytes: u64) -> Option<PlacementReservation> {
     look_with(|f, heaps| {
+        let adaptive = adaptive_buffers();
+        if adaptive && phase().blocks_placement() { return None; }
+        if adaptive && f.is_none() { return None; }
         if let Some(f) = f {
-            if !fits(effective_used(f, heaps), bytes, f.budget / 10 * 8) { return None; }
+            let (used, limit) = if adaptive {
+                (effective_used(f, heaps), placement_ceiling(f))
+            } else {
+                (effective_used(f, heaps), f.budget / 10 * 8)
+            };
+            if !fits(used, bytes, limit) { return None; }
         }
         PLACING.fetch_add(bytes, Relaxed);
         Some(PlacementReservation { bytes, committed: false })
     })
 }
 
-/// Failed allocations return their reservation. In-flight allocations
-/// survive sample refreshes; successful ones are charged until the next look.
+fn fits(used: u64, bytes: u64, limit: u64) -> bool {
+    used <= limit && bytes <= limit - used
+}
+
+/// Keep a reservation alive across sample refreshes until the actual
+/// allocation returns. Failed or refused allocations spend no budget.
+/// A successful allocation remains charged until the next sample.
 pub(crate) struct PlacementReservation { bytes: u64, committed: bool }
 
 impl PlacementReservation {
@@ -349,6 +632,7 @@ const SHARE_UNDER: u64 = 10 << 30;
 
 /// The bytes [`reserve_placement`] allowed since the last look at the system.
 static PLACED_SINCE: AtomicU64 = AtomicU64::new(0);
+/// In-flight allocations survive a sample refresh.
 static PLACING: AtomicU64 = AtomicU64::new(0);
 static GROWING: AtomicU64 = AtomicU64::new(0);
 
@@ -405,11 +689,17 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(all.saturating_sub(pooled))
         )
     });
+    let adaptive = if adaptive_buffers() {
+        let [down, down_bytes, up, up_bytes, ram, ram_bytes, card, card_bytes, blocked] = crate::shadow::adaptive_stats();
+        format!("; adaptive buffers (cumulative): selected RAM {down}/{} MiB, selected VRAM {up}/{} MiB, rebuilt RAM {ram}/{} MiB, rebuilt VRAM {card}/{} MiB, blocked {blocked}; coordinator {:?}, shadow backing pending {} MiB, dropped {} MiB (cumulative)",
+            mb(down_bytes), mb(up_bytes), mb(ram_bytes), mb(card_bytes), phase(),
+            mb(RELEASE_PENDING.load(Relaxed)), mb(RELEASE_COMPLETED.load(Relaxed)))
+    } else { String::new() };
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
          is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
-         placed {} on 4 KiB, {} MB less than at 64 KiB",
+         placed {} on 4 KiB, {} MB less than at 64 KiB{adaptive}",
         mb(f.target()),
         mb(f.budget),
         if f.budget < f.system { " (--card-budget)" } else { "" },

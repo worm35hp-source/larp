@@ -350,6 +350,8 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
             picks.entry(at).or_insert_with(Picks::default);
         }
     }
+    // The state pins its bound and earlier heaps until reset.
+    state.clear();
     drop(heaps);
     let guard = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
     for &at in &host_pointers {
@@ -360,13 +362,44 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn rebound_heap_storage_is_retained_once_until_list_completion() {
+    let old = crate::descriptor::test_view_heap();
+    let new = crate::descriptor::test_view_heap();
+    let old_key = old.key();
+    let new_key = new.key();
+    let old_storage = std::sync::Arc::downgrade(&old.retain_storage());
+    let new_storage = std::sync::Arc::downgrade(&new.retain_storage());
+    let mut state = State::default();
+    let old_this = std::ptr::from_ref(old.as_ref()).cast();
+    let new_this = std::ptr::from_ref(new.as_ref()).cast();
+    state.set_heaps(&[old_this]);
+    state.set_heaps(&[old_this]);
+    state.set_heaps(&[new_this]);
+    assert_eq!(state.heaps[0], new_key);
+    assert_eq!(state.used_heaps.iter().filter(|h| h.key() == old_key).count(), 1);
+    drop(old);
+    drop(new);
+    assert!(old_storage.upgrade().is_some());
+    assert!(new_storage.upgrade().is_some());
+    state.tables_done();
+    assert!(old_storage.upgrade().is_none());
+    assert!(new_storage.upgrade().is_some()); // still the bound heap
+    state.clear();
+    assert!(new_storage.upgrade().is_none());
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
     hud_radar_group: u8,
     pipeline: usize,
-    /// View heap, sampler heap.
+    /// View heap and sampler heap identities (never raw object addresses).
     heaps: [usize; 2],
+    bound_heaps: [Option<std::sync::Arc<crate::descriptor::HeapStorage>>; 2],
+    /// Keep heaps replaced during recording alive until this list finishes.
+    used_heaps: Vec<std::sync::Arc<crate::descriptor::HeapStorage>>,
     graphics: Vec<Root>,
     compute: Vec<Root>,
     vertex: [VertexView; 32],
@@ -440,7 +473,7 @@ pub(crate) struct State {
     /// asked the list about: a bind of the same takes no lock of the list's.
     /// Cached `(list_id, heaps, gpu)` for `heap_buffers` ([0]) and `view_shifts` ([1]).
     heap_tables: [(u64, [usize; 2], u64); 2],
-    /// The dynamic slots the list holds: title heap, first, count; given
+    /// The dynamic slots the list holds: unique title heap key, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
     /// The host resources of the views made at single slots of the list's
@@ -837,6 +870,7 @@ impl State {
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
+            self.used_heaps.clear();
             return;
         }
         if self.tables_gone {
@@ -861,6 +895,7 @@ impl State {
         self.singles.1.clear();
         self.list_views.clear();
         self.tables_gone = true;
+        self.used_heaps.clear();
     }
 }
 
@@ -1418,13 +1453,13 @@ const SINGLES_AT_ONCE: u32 = 16;
 const LIST_MOST: u32 = 1 << 14;
 
 /// How many of the entries of `table`, a handle that lies in `heap`
-/// ([`crate::descriptor::Heap::index`]), lie in the heap: the first so
+/// ([`crate::descriptor::HeapStorage::index`]), lie in the heap: the first so
 /// many. Entry k, at `table` + 32·k, is at or past the heap's start as
 /// `table` is, so it lies in the heap exactly when it is below the heap's
-/// end ([`crate::descriptor::Heap::end`]): when k < ceil((end − table) / 32).
+/// end ([`crate::descriptor::HeapStorage::end`]): when k < ceil((end − table) / 32).
 /// Found once for a table, so that no entry's test divides; past these, an
 /// entry has no record (`State::list_entry` names the null slot).
-fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
+fn entries_in(heap: &crate::descriptor::HeapStorage, table: u64) -> u32 {
     u32::try_from(heap.end().saturating_sub(table).div_ceil(32)).unwrap_or(u32::MAX)
 }
 
@@ -1778,7 +1813,7 @@ static HEAP_PICKS: std::sync::Mutex<Option<std::collections::HashMap<usize, Pick
     std::sync::Mutex::new(None);
 
 /// Drops the per-heap buffer-view cache when a title descriptor heap's
-/// `HostHeap` is destroyed (`crate::descriptor::Heap::drop`).
+/// `HostHeap` is destroyed (`crate::descriptor::HeapStorage::drop`).
 pub(crate) fn forget_heap(host: &crate::descriptor::host::HostHeap) {
     forget_heap_at(std::ptr::from_ref(host) as usize);
 }
@@ -2463,6 +2498,8 @@ impl State {
             hud_radar_group,
             pipeline,
             heaps,
+            bound_heaps,
+            used_heaps,
             graphics,
             compute,
             vertex,
@@ -2523,6 +2560,8 @@ impl State {
         *hud_radar_group = 0;
         *pipeline = 0;
         *heaps = [0; 2];
+        *bound_heaps = Default::default();
+        used_heaps.clear();
         graphics.reuse();
         compute.reuse();
         *vertex = [VertexView::default(); 32];
@@ -2766,12 +2805,22 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        // A rebind must not destroy storage still named by earlier commands
+        // in this recording. Keep each replaced heap at most once.
+        for old in self.bound_heaps.iter().flatten() {
+            if !self.used_heaps.iter().any(|h| h.key() == old.key()) {
+                self.used_heaps.push(old.clone());
+            }
+        }
         self.heaps = [0; 2];
+        self.bound_heaps = Default::default();
         self.heap_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
-                let samplers = crate::descriptor::heap(h).samplers();
-                self.heaps[usize::from(samplers)] = h as usize;
+                let storage = crate::descriptor::heap(h).retain_storage();
+                let slot = usize::from(storage.samplers());
+                self.heaps[slot] = storage.key();
+                self.bound_heaps[slot] = Some(storage);
             }
         }
     }
@@ -3213,10 +3262,8 @@ impl State {
         compute: bool,
         writes: bool,
     ) -> Option<crate::memory::Ready> {
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => crate::descriptor::heap(h as This).host(),
-        }?;
+        let storage = self.bound_heaps[0].as_ref()?.clone();
+        let heap = storage.host()?;
         let mut addresses = std::mem::take(&mut self.scratch.addresses);
         let mut constants = std::mem::take(&mut self.scratch.constants);
         addresses.clear();
@@ -3235,11 +3282,8 @@ impl State {
     }
 
     /// The bound heap holding `handle`.
-    fn heap_of(&self, handle: u64) -> Option<&'static crate::descriptor::Heap> {
-        self.heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
+    fn heap_of(&self, handle: u64) -> Option<&crate::descriptor::HeapStorage> {
+        self.bound_heaps.iter().flatten().map(|h| h.as_ref())
             .find(|h| h.index(handle).is_some())
     }
 
@@ -3460,10 +3504,8 @@ impl State {
         if self.host_heaps != self.heaps {
             let mut heaps: [Option<ID3D12DescriptorHeap>; 2] = [None, None];
             let mut n = 0usize;
-            for &h in &self.heaps {
-                if h != 0
-                    && let Some(host_heap) = crate::descriptor::heap(h as This).host()
-                {
+            for h in self.bound_heaps.iter().flatten() {
+                if let Some(host_heap) = h.host() {
                     list.keep(&host_heap.heap);
                     if n < heaps.len() {
                         heaps[n] = Some(host_heap.heap.clone());
@@ -3763,6 +3805,12 @@ impl State {
     /// copy back cover all that is left of the title's buffer.
     fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
+        // Root UAVs have no resource creation flags of their own. Demote
+        // a CPU-uploaded object before resolving the backing, including
+        // read-only UAVs that could be reused by a later writing shader.
+        if let Some(a) = address {
+            crate::bufobj::destination(a as usize, 1);
+        }
         let find = |a: u64| {
             let s = crate::descriptor::host::find_in_list(a, 1)?;
             let flags = s.host_shape().1;
@@ -3781,15 +3829,17 @@ impl State {
                 s.gpu_writes(list, a, len);
             }
         };
-        let heap = match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        };
-        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+        let storage = self.bound_heaps[0].clone();
+        let Some((heap, host)) = storage.as_ref().and_then(|h| Some((h, h.host()?))) else {
             once!("draw: dropped, a root UAV without a bound view heap");
             return false;
         };
-        let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
+        let key = (heap.key(), address.unwrap_or(0), 0);
+        // Keep the old descriptor slot alive for commands already recorded;
+        // allocate another slot rather than modifying it in place.
+        if self.root_uav_slots.get(&key).is_some_and(|(_, s)| s.as_ref().is_some_and(|s| s.superseded())) {
+            self.root_uav_slots.remove(&key);
+        }
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
@@ -3915,12 +3965,7 @@ impl State {
         {
             return Some(self.heap_tables[1].2);
         }
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+        let heap = self.bound_heaps[0].as_ref()?.clone();
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
         let asked = (id, self.heaps, gpu);
@@ -3958,12 +4003,7 @@ impl State {
         {
             return Some(self.heap_tables[0].2);
         }
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+        let heap = self.bound_heaps[0].as_ref()?.clone();
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
         let asked = (id, self.heaps, gpu);
@@ -4683,7 +4723,7 @@ impl State {
         }
         // User data that names a slot of the view heap holding a buffer
         // view (as the op record reads them).
-        let heap = (self.heaps[0] != 0).then(|| crate::descriptor::heap(self.heaps[0] as This));
+        let heap = self.bound_heaps[0].as_deref();
         for u in &t.host.user_data {
             if let RootType::Other(_) = u.root {
                 continue;
@@ -4834,12 +4874,7 @@ impl State {
             if unreadable > 0 {
                 notes.push(format!("{spec}: the source's word is unreadable in {unreadable} element(s)"));
             }
-            let view_heap = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .map(|&h| crate::descriptor::heap(h as This))
-                .find(|h| !h.samplers());
+            let view_heap = self.bound_heaps[0].as_deref();
             for (index, elements) in &slots {
                 let mut named_by: Vec<String> = elements.iter().take(8).map(u64::to_string).collect();
                 if elements.len() > 8 {
@@ -4911,9 +4946,7 @@ impl State {
                 );
             }
         }
-        let views = (self.heaps[0] != 0)
-            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
-            .flatten();
+        let views = self.bound_heaps[0].as_ref().and_then(|h| h.host());
         for stage in &p.stages {
             let t = stage.translated();
             let _ = write!(text, " | {}:", stage.shader.hash);
@@ -4956,10 +4989,7 @@ impl State {
     fn watch_picks(&self, p: &HostPipeline, compute: bool) {
         use crate::pickwatch;
         let Some(w) = pickwatch::wanted() else { return };
-        if self.heaps[0] == 0 {
-            return;
-        }
-        let heap = crate::descriptor::heap(self.heaps[0] as This);
+        let Some(heap) = self.bound_heaps[0].as_ref() else { return };
         let Some(host) = heap.host() else { return };
         // The view the listing names `s<slot>+<dword>`.
         let named = |(slot, dword): pickwatch::Named| match self.roots_ref(compute).get(usize::from(slot)) {
@@ -5007,12 +5037,7 @@ impl State {
     /// ([`larp_shader::emit::SLOT_STRIDES`]; diagnostics).
     #[cfg(feature = "diagnostics")]
     fn strides_heap(&self) -> Option<String> {
-        let heap = self
-            .heaps
-            .iter()
-            .filter(|&&h| h != 0)
-            .map(|&h| crate::descriptor::heap(h as This))
-            .find(|h| !h.samplers())?;
+        let heap = self.bound_heaps[0].as_ref()?.clone();
         Some(crate::host::heap_kind(heap.host()?.strides_buffer()?))
     }
 
@@ -5414,15 +5439,12 @@ impl State {
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
-        let Some(heap) = (match self.heaps[0] {
-            0 => None,
-            h => Some(crate::descriptor::heap(h as This)),
-        }) else {
+        let Some(heap) = self.bound_heaps[0].clone() else {
             once!("draw: dropped, a stage reads its tables through lists without a bound view heap");
             return None;
         };
         let host = heap.host()?;
-        let heap_key = std::ptr::from_ref(heap) as usize;
+        let heap_key = heap.key();
         let staged_here = crate::descriptor::stage::region_in(&host.heap);
         // Live from here, before any look at a staged view
         // (`crate::descriptor::stage::Live`): what the lists name and made
@@ -5509,7 +5531,7 @@ impl State {
             let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
-            let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
+            let stood = self.stand(list, host, &heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
             self.lent = Some(std::mem::replace(self.built_mut(compute, at), built));
             stood?;
             let reach = (table_plan.named.len() as u32).max(picks.last().map_or(0, |&k| k + 1));
@@ -5518,7 +5540,7 @@ impl State {
             let twins = if table_plan.half_dwords.is_empty() {
                 Vec::new()
             } else {
-                half_twins(heap, &self.live, table, &table_plan.half_dwords)
+                half_twins(&heap, &self.live, table, &table_plan.half_dwords)
             };
             let built = self.built_ref(compute, at);
             let len = built.words.len();
@@ -5694,7 +5716,7 @@ impl State {
         &mut self,
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
-        heap: &crate::descriptor::Heap,
+        heap: &crate::descriptor::HeapStorage,
         heap_key: usize,
         staged_here: bool,
         (table, first, described): (u64, u32, Described),
@@ -7346,7 +7368,7 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
 /// an unsigned twin (`crate::halves::twin`): (entry, view, twin). Each half
 /// place's view is counted by its format (`crate::halves::looked`).
 fn half_twins(
-    heap: &crate::descriptor::Heap,
+    heap: &crate::descriptor::HeapStorage,
     live: &crate::descriptor::stage::Live,
     table: u64,
     halves: &[u32],

@@ -56,6 +56,9 @@ pub enum Target {
     NvapiCvv,
     CvvPolicy,
     CvvWindow,
+    CoherentTaken,
+    StrictIndirectWrites,
+    AdaptiveBuffers,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -85,7 +88,8 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::NvapiCvv => Some("off"),
+            Target::NvapiCvv | Target::CoherentTaken | Target::AdaptiveBuffers => Some("off"),
+            Target::StrictIndirectWrites => Some("on"),
             Target::CvvPolicy => Some("legacy"),
             Target::CvvWindow => Some("4096"),
             Target::Language => Some("auto"),
@@ -111,6 +115,9 @@ impl Target {
             | Target::NvapiCvv
             | Target::CvvPolicy
             | Target::CvvWindow
+            | Target::CoherentTaken
+            | Target::StrictIndirectWrites
+            | Target::AdaptiveBuffers
             | Target::FirstPerson
             | Target::Language => false,
         }
@@ -493,6 +500,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("0", 0.0), c("256", 256.0), c("512", 512.0), c("1024", 1024.0), c("1536", 1536.0), c("2048", 2048.0), c("3072", 3072.0), c("4096", 4096.0)],
         when: When::Start("CVV window budget is selected at startup"),
         env: Some("LARP_CVV_WINDOW_MIB"),
+    },
+    Setting {
+        key: "coherent_taken",
+        page: Page::Picture,
+        label: "Coherent GPU ownership (experimental)",
+        about: "Experimental GPU ownership for eligible coherent heap buffers. May reduce copying; can cause corruption or crashes. Off by default. Restart required.",
+        target: Target::CoherentTaken,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("resource ownership is chosen during creation"),
+        env: Some("LARP_COHERENT_TAKEN"),
+    },
+    Setting {
+        key: "strict_indirect_writes",
+        page: Page::Picture,
+        label: "Strict indirect GPU writes",
+        about: "Preserve writes through raw GPU addresses, including idle numbered buffers. On by default; may be slower. Off uses the former heuristic and can miss GPU writes. Restart required.",
+        target: Target::StrictIndirectWrites,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("indirect memory policy is fixed for the run"),
+        env: Some("LARP_RAGE_INDIRECT_WRITES"),
+    },
+    Setting {
+        key: "adaptive_buffers",
+        page: Page::Picture,
+        label: "Adaptive RAM/VRAM buffers (experimental)",
+        about: "Under VRAM pressure, retire idle CPU-authored buffer copies and rebuild them in RAM on use. With spare VRAM, eligible hot RAM copies can return to VRAM. GPU-written, referenced and pinned buffers are excluded. May increase PCIe transfers. Off by default; restart recommended.",
+        target: Target::AdaptiveBuffers,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("adaptive placement is chosen for the run"),
+        env: Some("LARP_ADAPTIVE_BUFFERS"),
     },
     Setting {
         key: "first_person",

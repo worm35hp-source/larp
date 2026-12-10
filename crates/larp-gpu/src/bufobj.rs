@@ -121,9 +121,14 @@ pub(crate) enum Leave {
     /// A write of the layer's into its title memory (a copy-back of a
     /// mirrored copy over it, a title copy done in title memory).
     LayerWrite = 4,
+    /// A GPU-readable allocation is kept in host memory to respect the VRAM budget.
+    RamPlacement = 5,
 }
 
-const LEAVES: usize = 4;
+const LEAVES: usize = 5;
+static DEPARTURES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn has_departures() -> bool { DEPARTURES.load(Acquire) }
 
 #[cfg(feature = "diagnostics")]
 const LEAVE_WORDS: [&str; LEAVES] = [
@@ -131,6 +136,7 @@ const LEAVE_WORDS: [&str; LEAVES] = [
     "shader writes declared",
     "a copy's destination",
     "a write of the layer's",
+    "VRAM budget or allocation fallback",
 ];
 
 /// A buffer object of the class (or one that left it).
@@ -148,6 +154,8 @@ pub(crate) struct Object {
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
+    /// GPU backing generation, advanced only under the shadow table lock.
+    generation: AtomicU64,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
     /// Its memory is the caller's (the creation's memory field), not
@@ -163,7 +171,7 @@ pub(crate) struct Object {
     /// The check's hash of its title bytes and the events it was taken at;
     /// `None` inside when its bytes could not be read.
     #[cfg(feature = "diagnostics")]
-    check: std::sync::Mutex<Option<(u64, Option<u64>)>>,
+    check: std::sync::Mutex<Option<(u64, Option<Vec<Option<u64>>>)>>,
 }
 
 impl Object {
@@ -189,6 +197,7 @@ impl Object {
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
             by_api,
             borrowed,
             used: AtomicBool::new(false),
@@ -206,7 +215,32 @@ impl Object {
 
     /// Whether a write lock on it is open now.
     pub(crate) fn lock_open(&self) -> bool {
-        self.open.load(Relaxed) > 0
+        self.open.load(Acquire) > 0
+    }
+
+    /// Borrowed allocations may have untracked aliases. Never migrate
+    /// their physical backing using only this object's access history.
+    pub(crate) fn rebuildable(&self) -> bool {
+        !self.borrowed && !self.lock_open()
+    }
+
+    pub(crate) fn ram_placement(&self) -> bool {
+        self.left.load(Acquire) == Leave::RamPlacement as u8
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Acquire)
+    }
+
+    /// Only a complete, exclusive write-discard on an owned buffer may
+    /// replace its GPU allocation. Borrowed aliases must keep their backing.
+    pub(crate) fn can_discard(&self, address: usize, len: usize) -> bool {
+        !self.borrowed && self.in_class() && self.open.load(Acquire) == 1
+            && address == self.start && len == self.len && len != 0
+    }
+
+    pub(crate) fn advance_generation(&self) {
+        self.generation.fetch_add(1, Release);
     }
 
     /// It leaves the class for `why` (the first reason only): counted, said
@@ -214,10 +248,36 @@ impl Object {
     /// made again at their next use (`crate::descriptor::stage`), whose
     /// lookup gives them its mirrored copy.
     pub(crate) fn leave(&self, why: Leave) {
+        // The transition is permanent. Avoid a locked RMW on repeated declarations
+        // from stale views; the CAS still arbitrates concurrent first departures.
+        if self.left.load(Relaxed) != 0 {
+            return;
+        }
         if self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_err() {
             return;
         }
+        DEPARTURES.store(true, Release);
         add(LEFT + why as usize - 1, 1);
+        #[cfg(feature = "diagnostics")]
+        {
+            // Correlate actual violations of the uploaded policy with the
+            // original allocator fields. Count only the first departure.
+            static EVENTS: [AtomicU64; 16 * LEAVES] = [const { AtomicU64::new(0) }; 16 * LEAVES];
+            static BYTES: [AtomicU64; 16 * LEAVES] = [const { AtomicU64::new(0) }; 16 * LEAVES];
+            let cpu_kind = usize::from(self.mem_flags & 3);
+            let gpu_kind = usize::from((self.mem_flags >> 3) & 3);
+            let reason = why as usize - 1;
+            let index = (gpu_kind * 4 + cpu_kind) * LEAVES + reason;
+            if reason < LEAVES {
+                let bytes = BYTES[index].fetch_add(self.len as u64, Relaxed).wrapping_add(self.len as u64);
+                let count = EVENTS[index].fetch_add(1, Relaxed).wrapping_add(1);
+                if count.is_power_of_two() {
+                    tracing::debug!(cpu_kind, gpu_kind, reason, bind = self.bind,
+                        count, bytes, "RAGE allocation policy departure");
+                }
+            }
+        }
+
         crate::descriptor::stage::changed(self.start as u64, (self.start + self.len) as u64);
         #[cfg(feature = "diagnostics")]
         {
@@ -399,7 +459,10 @@ impl ObjectsTable {
 
     fn insert_if_disjoint(&mut self, object: &Arc<Object>) -> bool {
         let end = object.start.saturating_add(object.len);
-        if meeting(&self.map, object.start, end).next().is_some() {
+        // A zero-length entry does not overlap bytes but its exact key
+        // still belongs to the table. Never replace it and double-count bounds.
+        if self.map.contains_key(&object.start)
+            || meeting(&self.map, object.start, end).next().is_some() {
             return false;
         }
         self.map.insert(object.start, object.clone());
@@ -665,8 +728,9 @@ impl ObjectIndex {
         table
             .map
             .range(..=address)
-            .next_back()
+            .rev()
             .map(|(_, o)| o)
+            .find(|o| o.len != 0)
             .filter(|o| address < o.start.saturating_add(o.len))
             .cloned()
     }
@@ -681,8 +745,9 @@ impl ObjectIndex {
         table
             .map
             .range(..=at)
-            .next_back()
+            .rev()
             .map(|(_, o)| o)
+            .find(|o| o.len != 0)
             .is_some_and(|o| {
                 let obj_end = o.start.saturating_add(o.len);
                 at < obj_end && o.in_class() && end <= obj_end
@@ -750,17 +815,43 @@ pub(crate) fn registered_over(start: usize, len: usize) {
 
 /// The objects of `map` sharing a byte with `[at, end)`.
 fn meeting(map: &BTreeMap<usize, Arc<Object>>, at: usize, end: usize) -> impl Iterator<Item = &Arc<Object>> {
-    map.range(..end).rev().take_while(move |(_, o)| o.start.saturating_add(o.len) > at).map(|(_, o)| o)
+    // Empty registrations are not byte owners, but may be interspersed
+    // with live objects. Skip them before deciding whether to stop.
+    map.range(..end)
+        .rev()
+        .filter(|(_, o)| o.len != 0)
+        .take_while(move |(_, o)| o.start.saturating_add(o.len) > at)
+        .filter(move |_| at < end)
+        .map(|(_, o)| o)
 }
 
 /// The class's rule for a creation that allocated `[start, start + len)`
 /// with these bind flags and mem_flags: the heap it lies in, or why it is
 /// left out.
 pub(crate) fn decide(bind: u16, mem_flags: u16, start: usize, len: usize) -> Result<Heap, Out> {
-    if bind & 0x80 != 0 || bind == 0x104 || bind == 0x108 {
+    // RAGE passes these two fields independently to xmem_alloc_gpu_memory.
+    // Record the raw combination, not an assumed CPU/GPU ownership class.
+    // Diagnostics only: normal builds keep the existing placement policy.
+    #[cfg(feature = "diagnostics")]
+    {
+        use std::sync::atomic::AtomicU64;
+        static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+        static BYTES: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+        let cpu_kind = usize::from(mem_flags & 3);
+        let gpu_kind = usize::from((mem_flags >> 3) & 3);
+        let index = gpu_kind * 4 + cpu_kind;
+        let bytes = BYTES[index].fetch_add(len as u64, Relaxed).wrapping_add(len as u64);
+        let count = COUNTS[index].fetch_add(1, Relaxed).wrapping_add(1);
+        if count.is_power_of_two() {
+            tracing::debug!(cpu_kind, gpu_kind, bind, mem_flags, count, bytes,
+                "RAGE buffer allocation attribute sample");
+        }
+    }
+    let attrs = crate::wcheap::Attributes::new(bind, mem_flags);
+    if attrs.gpu_write() {
         return Err(Out::GpuWrite);
     }
-    if (mem_flags >> 3) & 2 != 0 {
+    if attrs.readback() {
         return Err(Out::Readback);
     }
     if crate::regions::in_wc_heap(start, len) {
@@ -893,6 +984,7 @@ pub(crate) fn layer_writes(at: usize, len: usize) {
 /// copies.
 #[inline]
 pub(crate) fn destination(at: usize, len: usize) {
+    crate::wcheap::destination_during_creation(at, len);
     leave_over(at, len, Leave::CopyDest);
 }
 
@@ -903,7 +995,7 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// A write lock (any mode but read) was opened on `object` (`tex_lock`
 /// returned true).
 pub(crate) fn lock_opened(object: &Object) {
-    object.open.fetch_add(1, Relaxed);
+    object.open.fetch_add(1, std::sync::atomic::Ordering::Release);
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
     object.events.fetch_add(1, Relaxed);
     add(LOCKS, 1);
@@ -923,7 +1015,8 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    // Publish completion only after the caller staged the CPU bytes.
+    let seen = object.open.fetch_update(std::sync::atomic::Ordering::AcqRel, Relaxed, |n| n.checked_sub(1)).is_ok();
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
@@ -938,12 +1031,15 @@ pub(crate) enum Closed {
     Sent,
     /// No copy yet: its first use reads title memory.
     BeforeUse,
+    /// The backing changed or staging could not be allocated. Do not
+    /// report the write as sent or as a first-use upload.
+    NotSent,
 }
 
 /// A close of a write lock on `object` was handled.
 pub(crate) fn closed(object: &Object, how: Closed) {
     match how {
-        Closed::Sent => {}
+        Closed::Sent | Closed::NotSent => {}
         Closed::BeforeUse => {
             add(CLOSES_BEFORE_USE, 1);
             #[cfg(feature = "diagnostics")]
@@ -973,9 +1069,19 @@ pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
     add(n, 1);
     add(b, bytes.len() as u64);
     #[cfg(feature = "diagnostics")]
-    check::sent(object, bytes);
+    check::sent(object, 0, bytes);
     #[cfg(not(feature = "diagnostics"))]
     let _ = object;
+}
+
+/// A partial close uploads exactly this range, not the whole object.
+pub(crate) fn sent_range(object: &Object, at: usize, bytes: &[u8]) {
+    add(CLOSES, 1);
+    add(CLOSE_BYTES, bytes.len() as u64);
+    #[cfg(feature = "diagnostics")]
+    check::sent(object, at, bytes);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (object, at);
 }
 
 /// A list of a program that stores by address declared every copy in the
@@ -1199,7 +1305,13 @@ pub(crate) mod check {
 
     /// The hash of `object`'s title bytes now; `None` if a page of them
     /// cannot be read.
-    fn read(object: &Object) -> Option<u64> {
+    const BLOCK: usize = 4096;
+
+    fn hashes(bytes: &[u8]) -> Vec<Option<u64>> {
+        bytes.chunks(BLOCK).map(|b| Some(hash(b))).collect()
+    }
+
+    fn read(object: &Object) -> Option<Vec<Option<u64>>> {
         thread_local! {
             static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -1212,7 +1324,7 @@ pub(crate) mod check {
                 return None;
             }
             add(CHECK_BYTES, object.len as u64);
-            Some(hash(&s))
+            Some(hashes(&s))
         })
     }
 
@@ -1227,9 +1339,32 @@ pub(crate) mod check {
     }
 
     /// `bytes`, read from `object`'s title memory just now, went up.
-    pub(crate) fn sent(object: &Object, bytes: &[u8]) {
+    pub(crate) fn sent(object: &Object, at: usize, bytes: &[u8]) {
         let events = object.events.load(Relaxed);
-        *object.check.lock().unwrap_or_else(|e| e.into_inner()) = Some((events, Some(hash(bytes))));
+        let mut slot = object.check.lock().unwrap_or_else(|e| e.into_inner());
+        if at == 0 && bytes.len() == object.len {
+            *slot = Some((events, Some(hashes(bytes))));
+            return;
+        }
+        let Some(end) = at.checked_add(bytes.len()).filter(|&end| end <= object.len) else {
+            *slot = Some((events, None));
+            return;
+        };
+        if bytes.is_empty() { return; }
+        let mut kept = slot.take().and_then(|(_, hashes)| hashes)
+            .unwrap_or_else(|| vec![None; object.len.div_ceil(BLOCK)]);
+        for i in at / BLOCK..=(end - 1) / BLOCK {
+            let from = i * BLOCK;
+            let to = from.saturating_add(BLOCK).min(object.len);
+            // Without the old bytes a partly covered block cannot be
+            // reconstructed. Do not silently bless untracked title writes.
+            kept[i] = if at <= from && to <= end {
+                Some(hash(&bytes[from - at..to - at]))
+            } else {
+                None
+            };
+        }
+        *slot = Some((events, Some(kept)));
     }
 
     /// Where the sweep goes on from, and the frame it last ran in.
@@ -1273,7 +1408,7 @@ pub(crate) mod check {
         CURSOR.lock().unwrap_or_else(|e| e.into_inner()).0 = next;
         for o in todo {
             let before = o.events.load(Relaxed);
-            let Some((at, Some(kept))) = *o.check.lock().unwrap_or_else(|e| e.into_inner()) else {
+            let Some((at, Some(kept))) = o.check.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
                 continue;
             };
             if at != before || o.lock_open() {
@@ -1286,7 +1421,7 @@ pub(crate) mod check {
                 continue;
             }
             match now {
-                Some(now) if now != kept => changed(&o),
+                Some(now) if kept.iter().zip(now.iter()).any(|(a, b)| a.is_some() && a != b) => changed(&o),
                 _ => {}
             }
         }
@@ -1426,7 +1561,7 @@ pub(crate) fn report(frames: f64) {
         .map(|i| format!("{} {:.2} ({} since the start)", LEAVE_WORDS[i], per(LEFT + i), ever[LEFT + i]))
         .collect();
     tracing::debug!(
-        "  buffer objects that left the class, per frame by reason (expected 0): {}; objects' copies \
+        "  buffer objects that left the class, per frame by reason: {}; objects' copies \
          in the by-address directory when a program that stores by address was recorded (not taken as a write) {:.1} \
          ({} since the start)",
         leaves.join(", "),
@@ -1501,6 +1636,37 @@ mod tests {
     }
 
     #[test]
+    fn write_window_remains_non_rebuildable_until_close_is_published() {
+        let object = make_obj(0x1000, 0x1000, Heap::WcHeap, false);
+        assert!(object.rebuildable());
+        lock_opened(&object);
+        assert!(object.lock_open());
+        assert!(!object.rebuildable());
+        lock_opened(&object);
+        assert!(lock_closing(&object));
+        assert!(object.lock_open(), "another writer is still open");
+        assert!(!object.rebuildable());
+        assert!(lock_closing(&object));
+        assert!(!object.lock_open());
+        assert!(object.rebuildable());
+    }
+
+    #[test]
+    fn empty_registration_does_not_hide_live_buffer_or_replace_key() {
+        let idx = ObjectIndex::new();
+        let live = make_obj(0x1000, 0x1000, Heap::WcHeap, false);
+        let empty = make_obj(0x1800, 0, Heap::WcHeap, false);
+        assert!(idx.insert_replacing(&live).is_empty());
+        assert!(idx.insert_replacing(&empty).is_empty());
+        assert!(Arc::ptr_eq(&idx.holding(0x1900).unwrap(), &live));
+        assert!(idx.in_one(0x1900, 0x100));
+        assert!(Arc::ptr_eq(&idx.at(0x1800).unwrap(), &empty));
+        let duplicate = make_obj(0x1800, 0, Heap::Coherent, true);
+        assert!(!idx.insert_borrowed(&duplicate));
+        assert_eq!(idx.read().heaps[Heap::WcHeap as usize].count, 2);
+    }
+
+    #[test]
     fn object_index_per_heap_bounds_and_queries_match_reference() {
         let idx = ObjectIndex::new();
         let mut reference: BTreeMap<usize, Arc<Object>> = BTreeMap::new();
@@ -1525,14 +1691,16 @@ mod tests {
                 let ref_at = reference.get(&at).map(Arc::as_ptr);
                 let ref_holding = reference
                     .range(..=at)
-                    .next_back()
+                    .rev()
                     .map(|(_, o)| o)
+                    .find(|o| o.len != 0)
                     .filter(|o| at < o.start.saturating_add(o.len))
                     .map(Arc::as_ptr);
                 let ref_in_one = reference
                     .range(..=at)
-                    .next_back()
+                    .rev()
                     .map(|(_, o)| o)
+                    .find(|o| o.len != 0)
                     .is_some_and(|o| {
                         let o_end = o.start.saturating_add(o.len);
                         at < o_end && o.in_class() && end <= o_end

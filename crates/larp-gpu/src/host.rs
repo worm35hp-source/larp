@@ -1213,6 +1213,12 @@ pub(crate) fn host_ram_ok() -> bool {
     host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
 }
 
+/// Conservative headroom for adaptive RAM rebuilds, above the configured
+/// native floor. The budget limits a sweep, not future title allocations.
+pub(crate) fn adaptive_ram_headroom() -> u64 {
+    available_physical_ram().map_or(u64::MAX, |a| a.saturating_sub(host_ram_floor_mb() << 20))
+}
+
 #[cfg(test)]
 mod host_ram_floor_tests {
     use super::*;
@@ -1285,6 +1291,11 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    let mip_pending = if crate::cardmem::adaptive_buffers() {
+        crate::mips::trim_for_adaptive()
+    } else { Some(0) };
+    let pressure = crate::cardmem::coordinated_pressure(mip_pending);
+    crate::shadow::adapt_registered_buffers(pressure);
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -4949,7 +4960,7 @@ struct Deferred {
     indirect_used: u64,
     /// Buffer objects (`crate::bufobj`) the list used while a write lock
     /// on them was open, each once: their bytes go up at its submission.
-    open_uses: Vec<std::sync::Arc<crate::bufobj::Object>>,
+    open_uses: Vec<(std::sync::Arc<crate::bufobj::Object>, u64)>,
     /// Fills of table constant views done at the list's close instead of
     /// as steps (`crate::fillclose`).
     at_close: crate::fillclose::AtClose,
@@ -8191,7 +8202,7 @@ impl Host {
                     to: &send.copy.buffer,
                     from: &send.upload,
                     offset: send.offset,
-                    at: 0,
+                    at: send.at,
                     len: send.len,
                 });
             }
@@ -8255,7 +8266,7 @@ impl Host {
             (|| -> windows::core::Result<()> {
                 crate::barriers::copy_before_on(&list)?;
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -8301,7 +8312,7 @@ impl Host {
                     to: send.copy.buffer.clone(),
                     from: send.upload.clone(),
                     offset: send.offset,
-                    at: 0,
+                    at: send.at,
                     len: send.len,
                 })
                 .collect();
@@ -8333,7 +8344,7 @@ impl Host {
                 crate::barriers::copy_before_on(&list)?;
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    list.CopyBufferRegion(&send.copy.buffer, send.at, &send.upload, send.offset, send.len);
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<()> {
@@ -9711,8 +9722,8 @@ impl Host {
             }
         }
         // All fallback ranges come from one snapshot behind one fence.
-        // Join touching or overlapping ranges of the same resource
-        // to avoid duplicate PCIe transfers and unnecessary copy commands.
+        // Join touching or overlapping ranges of the same resource,
+        // as in the tested ReBAR branch, to reduce copy commands.
         // Preserve the original ordering of different shadows: distinct
         // physical resources can cover overlapping title addresses. Only
         // coalesce within consecutive runs of the very same shadow.
@@ -11009,6 +11020,12 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        // A list may have named an uploaded object before it was promoted.
+        // Add its mirror refresh before planning queue dependencies or
+        // preparing any GPU-write steps in this submission.
+        if crate::bufobj::has_departures() {
+            for run in runs { run.prepare_promoted_uses(); }
+        }
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -11319,18 +11336,21 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+            // A completed close has already queued its bytes; reuploading
+            // the entire object here wastes bandwidth and can overwrite
+            // unrelated bytes after a partial NoOverwrite close.
+            for (object, generation) in used.iter().filter(|(o, g)| o.generation() == *g && o.lock_open()) {
+                if !sent_objects.insert((std::sync::Arc::as_ptr(object), *generation)) {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                if matches!(crate::shadow::object_written_generation(object, *generation, None), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
                 }
             }
             #[cfg(feature = "diagnostics")]
             if !used.is_empty() {
-                crate::bufobj::submitting(used);
+                crate::bufobj::submitting(used.into_iter().filter(|(o, g)| o.generation() == *g).map(|(o, _)| o).collect());
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -11350,6 +11370,9 @@ impl Host {
             if crate::heapfeed::queued() {
                 crate::heapfeed::send(self, this_submission);
             }
+        }
+        for run in runs {
+            crate::copyback::readbacks::bind_submission(&mut run.deferred().readback_backs, this_submission);
         }
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
@@ -13309,12 +13332,12 @@ impl HostList {
     /// The list uses the buffer object `object` (`crate::bufobj`) while a
     /// write lock on it is open: noted once per object, and counted.
     /// Whether this was the list's first such use of it.
-    pub(crate) fn note_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
+    pub(crate) fn note_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>, generation: u64) -> bool {
         let mut d = self.deferred();
-        if d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
+        if d.open_uses.iter().any(|(o, g)| std::sync::Arc::ptr_eq(o, object) && *g == generation) {
             return false;
         }
-        d.open_uses.push(object.clone());
+        d.open_uses.push((object.clone(), generation));
         drop(d);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
@@ -13326,12 +13349,12 @@ impl HostList {
     /// yet taken.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn noted_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
-        self.deferred().open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
+        self.deferred().open_uses.iter().any(|(o, g)| std::sync::Arc::ptr_eq(o, object) && *g == object.generation())
     }
 
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
-    pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+    pub(crate) fn take_open_uses(&self) -> Vec<(std::sync::Arc<crate::bufobj::Object>, u64)> {
         std::mem::take(&mut self.deferred().open_uses)
     }
 
@@ -13382,6 +13405,18 @@ impl HostList {
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
+    }
+
+    fn prepare_promoted_uses(&self) {
+        let copies: Vec<_> = self.deferred().copies_held.values()
+            .filter(|s| s.needs_promotion_refresh()).cloned().collect();
+        if copies.is_empty() { return; }
+        for copy in &copies { copy.prepare_promoted(); }
+        let mut d = self.deferred();
+        d.copies.splice(0..0, copies.into_iter().map(|copy| {
+            let (start, len) = copy.span();
+            Step::Refresh(copy, start as usize, len as usize, Ask::sizeless(crate::askwhy::Who::RtWhole))
+        }));
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.

@@ -107,8 +107,9 @@ impl Staging {
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
         let (name, made) = (self.name, self.made);
         let want = |own| Want { len, own, name, made };
-        // Use existing arena capacity for large transfers too, but do
-        // not create a new arena for transfers over ARENA_PIECE_MOST.
+        // A large transfer normally gets its own buffer, but it can use
+        // existing space without allocating another resource. Do not make
+        // a new arena for transfers over ARENA_PIECE_MOST.
         if len > ARENA {
             return Err(want(true));
         }
@@ -164,13 +165,19 @@ impl Staging {
     /// piece, else [`Staging::cut`]. What of `made` is not used stays in it,
     /// for the caller to drop with its lock let go.
     pub(crate) fn cut_from(&mut self, len: u64, made: &mut Option<Made>) -> Result<Piece, Want> {
+        // A producer can have filled the allocation gap while our lock
+        // was released to make a buffer. Reuse an existing arena first.
+        let want = match self.cut(len) {
+            Ok(piece) => return Ok(piece),
+            Err(want) => want,
+        };
         match made.take().map(|m| self.cut_with(len, m)) {
             Some(Ok(piece)) => Ok(piece),
             Some(Err(m)) => {
                 *made = Some(m);
-                self.cut(len)
+                Err(want)
             }
-            None => self.cut(len),
+            None => Err(want),
         }
     }
 
@@ -202,8 +209,9 @@ impl Staging {
         }
     }
 
-    /// On allocation failure only, reclaim arenas with no pending work.
-    /// The caller drops these buffers outside the staging lock.
+    /// On allocation failure only: return arenas whose queued pieces
+    /// and GPU submissions have all completed, even the current arena.
+    /// Drop the returned resources outside the staging lock.
     pub(crate) fn reclaim_finished(&mut self, finished: u64) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
@@ -245,7 +253,8 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        // A small transfer may still fit when the full arena cannot.
+        // Under RAM pressure an arena can fail even when the requested
+        // small transfer would fit. Dedicated buffers bypass arena reuse.
         let (buffer, data, own, bytes) = match host.upload_buffer(crate::hostmem::Pool::Upload, bytes) {
             Some((buffer, data)) => (buffer, data, self.own, bytes),
             None if !self.own => {
@@ -288,6 +297,19 @@ mod tests {
         assert!(!usage.expired(14, idle_since));
         assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
         assert!(usage.expired(14, idle_since + IDLE_MS));
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 upload buffers"]
+    fn a_racing_allocation_does_not_add_an_unneeded_arena() {
+        let mut staging = Staging::new("test upload", |_, _| {});
+        let make = || Want { len: 16, own: false, name: "test upload", made: |_, _| {} }.make().unwrap();
+        let first = staging.cut_with(16, make()).ok().unwrap();
+        let mut extra = Some(make());
+        let next = staging.cut_from(16, &mut extra).ok().unwrap();
+        assert_eq!(first.arena, next.arena);
+        assert!(extra.is_some(), "caller drops unused allocation outside lock");
+        assert_eq!(staging.arenas.len(), 1);
     }
 
     #[test]

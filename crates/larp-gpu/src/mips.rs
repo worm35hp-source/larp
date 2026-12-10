@@ -1694,7 +1694,7 @@ impl Store {
         self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let Some(f) = crate::cardmem::figures_for_trim() else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
@@ -1812,6 +1812,22 @@ pub(crate) fn kept_bytes() -> u64 {
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
+}
+
+/// Give the existing mip cache its normal trim opportunity before the
+/// adaptive sweep. Avoid blocking on a recording thread. Pending mip
+/// bytes are only a reason to defer, not proof of physical VRAM release.
+pub(crate) fn trim_for_adaptive() -> Option<u64> {
+    let mut g = MIPS.try_lock().ok()?;
+    let Some(m) = g.as_mut() else { return Some(0) };
+    // The sweep may be the first chance after a new allocation in the
+    // same frame; repeat the pressure check, not just the cache ceiling.
+    m.store.looked = None;
+    m.store.trim();
+    let finished = crate::host::finished();
+    let frame = crate::frame::current();
+    m.store.going.retain(|&(started, at, _)| finished < started || frame < at.saturating_add(GOING_FRAMES));
+    Some(m.store.going.iter().map(|g| g.2).sum())
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change

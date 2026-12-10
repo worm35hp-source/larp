@@ -268,7 +268,7 @@ pub(crate) fn behind(
         readbacks::not_recorded(&buffer_copies);
         return None;
     };
-    readbacks::recorded(last, buffer_copies, frame);
+    readbacks::recorded(last, buffer_copies, frame, number);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
         last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());

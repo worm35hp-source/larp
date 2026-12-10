@@ -48,6 +48,105 @@ macro_rules! once {
     }};
 }
 
+/// CPU uploads are assigned a generation when staged, and become visible
+/// to subsequent GPU submissions when the upload queue is drained.
+#[derive(Default)]
+struct UploadOrder {
+    staged: u64,
+    drained: u64,
+    backing: u64,
+    writes: Vec<(u64, usize, usize)>,
+    copies: BTreeMap<u64, usize>,
+    /// Explicit Discard/NoOverwrite locks currently held by the title.
+    open: BTreeMap<(usize, usize), usize>,
+}
+impl UploadOrder {
+    fn discard(&mut self, old: u64, next: u64, len: usize) -> bool {
+        if self.backing != old || self.open.len() != 1 || self.open.get(&(0, len)) != Some(&1) {
+            return false;
+        }
+        self.backing = next;
+        true
+    }
+    fn stage(&mut self, from: usize, to: usize) -> u64 {
+        self.staged += 1;
+        self.writes.push((self.staged, from, to));
+        self.staged
+    }
+    fn drain(&mut self, generation: u64) {
+        self.drained = self.drained.max(generation);
+        self.prune();
+    }
+    fn begin_copy(&mut self) -> u64 {
+        *self.copies.entry(self.drained).or_default() += 1;
+        self.drained
+    }
+    fn rebind_copy(&mut self, old: u64) -> u64 {
+        if old == self.drained { return old; }
+        let new = self.begin_copy();
+        self.end_copy(old);
+        new
+    }
+    fn end_copy(&mut self, generation: u64) {
+        if let Some(n) = self.copies.get_mut(&generation) {
+            *n -= 1;
+            if *n == 0 { self.copies.remove(&generation); }
+        }
+        self.prune();
+    }
+    fn prune(&mut self) {
+        let oldest = self.copies.keys().next().copied().unwrap_or(self.drained);
+        self.writes.retain(|&(generation, _, _)| generation > oldest.min(self.drained));
+    }
+    fn landing_ranges<'a>(&self, generation: u64, ranges: &'a [(usize, usize)]) -> std::borrow::Cow<'a, [(usize, usize)]> {
+        let mut result = std::borrow::Cow::Borrowed(ranges);
+        for &(from, to) in self.open.keys() {
+            if result.iter().any(|&(a, b)| a < to && b > from) {
+                subtract_write(result.to_mut(), from, to);
+            }
+        }
+        for &(_, from, to) in self.writes.iter().filter(|&&(g, _, _)| g > generation) {
+            if result.iter().any(|&(a, b)| a < to && b > from) {
+                subtract_write(result.to_mut(), from, to);
+            }
+        }
+        result
+    }
+}
+
+/// Exact CPU-side reference for range updates. Bounded across all live
+/// readbacks, including copies held by in-flight submissions.
+static BASELINE_BYTES: AtomicU64 = AtomicU64::new(0);
+const BASELINE_LIMIT: u64 = 64 << 20;
+struct Baseline(Vec<u8>);
+impl Baseline {
+    fn new(len: usize) -> Option<Self> {
+        BASELINE_BYTES.fetch_update(Relaxed, Relaxed, |n| {
+            n.checked_add(len as u64).filter(|&v| v <= BASELINE_LIMIT)
+        }).ok()?;
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(len).is_err() {
+            BASELINE_BYTES.fetch_sub(len as u64, Relaxed);
+            return None;
+        }
+        bytes.resize(len, 0);
+        Some(Self(bytes))
+    }
+    fn read(start: usize, len: usize) -> Option<Self> {
+        let mut b = Self::new(len)?;
+        crate::host::read_title(start as *const u8, &mut b.0).then_some(b)
+    }
+    fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let mut b = Self::new(bytes.len())?;
+        b.0.copy_from_slice(bytes);
+        Some(b)
+    }
+    fn hash(&self) -> [u8; 32] { *blake3::hash(&self.0).as_bytes() }
+}
+impl Drop for Baseline {
+    fn drop(&mut self) { BASELINE_BYTES.fetch_sub(self.0.len() as u64, Relaxed); }
+}
+
 /// A readback object.
 pub(crate) struct Readback {
     pub(crate) start: usize,
@@ -57,12 +156,13 @@ pub(crate) struct Readback {
     coherent: bool,
     /// False once released. Holds release off while a landing is writing.
     alive: Mutex<bool>,
+    order: Mutex<UploadOrder>,
     /// Its copy on the card, once made (the check's compares).
     #[cfg(feature = "diagnostics")]
     copy: Mutex<Weak<Shadow>>,
     /// Read-back buffers with the submission that last used each.
     buffers: Mutex<Vec<(ID3D12Resource, u64)>>,
-    /// The frames the copies in the air were sent in, oldest first.
+    /// Submission and frame of each copy in the air, oldest first.
     in_air: Mutex<VecDeque<(u64, u64)>>,
     /// The frame the last landed copy was sent in, plus one (0: none).
     landed_sent: AtomicU64,
@@ -74,6 +174,9 @@ pub(crate) struct Readback {
     /// The hash of its title memory as the layer last left it (a landing)
     /// or sent it up (an upload); `None` before either.
     hash: Mutex<Option<[u8; 32]>>,
+    /// If known, the exact reference; its full hash is computed lazily
+    /// only for implicit CPU writes or diagnostic verification.
+    baseline: Mutex<Option<Baseline>>,
     #[cfg(feature = "diagnostics")]
     landings: AtomicU64,
     /// Read locks by what they found ([`Found`]).
@@ -122,12 +225,14 @@ impl Readback {
         let finished = crate::host::finished();
         {
             let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+            // The fence alone does not prove that the CPU has released
+            // every readback reference. Never overwrite an outstanding copy.
             if let Some(b) = buffers.iter_mut().find(|(b, used)| *used <= finished && crate::host::references(b) == 1) {
                 b.1 = number;
                 return Some(b.0.clone());
             }
         }
-        // Do not hold the pool lock across a driver allocation.
+        // Allocation may enter the driver: do not hold the pool lock.
         let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, self.len as u64)?;
         crate::host::name(&buffer, || format!("readback object {:#x}+{:#x}, copied back", self.start, self.len));
         add(BUFFERS, 1);
@@ -155,9 +260,12 @@ impl Readback {
     }
 
     /// Publishes an uploaded hash and advances `seq` by 2 under `self.hash`.
-    fn finish_upload(&self, hash: [u8; 32]) {
+    #[cfg(test)]
+    fn finish_upload(&self, hash: [u8; 32]) { self.finish_upload_hash(Some(hash)); }
+
+    fn finish_upload_hash(&self, hash: Option<[u8; 32]>) {
         let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
-        *slot = Some(hash);
+        *slot = hash;
         self.seq.fetch_add(2, Ordering::Release);
     }
 
@@ -173,9 +281,13 @@ impl Readback {
             return Compared::NotJudged;
         };
         std::sync::atomic::fence(Ordering::Acquire);
-        let slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
+        let baseline = self.baseline.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self.hash.lock().unwrap_or_else(|e| e.into_inner());
         if self.seq.load(Ordering::Acquire) != seq {
             return Compared::NotJudged;
+        }
+        if slot.is_none() {
+            *slot = baseline.as_ref().map(Baseline::hash);
         }
         match *slot {
             Some(want) if want == now => Compared::Equal(now, seq),
@@ -296,6 +408,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         #[cfg(feature = "diagnostics")]
         coherent,
         alive: Mutex::new(true),
+        order: Mutex::default(),
         #[cfg(feature = "diagnostics")]
         copy: Mutex::new(Weak::new()),
         buffers: Mutex::default(),
@@ -304,6 +417,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(None),
+        baseline: Mutex::new(Baseline::read(start, len)),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
@@ -322,22 +436,30 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
     // What the layer leaves there to begin with is what the creation left:
     // a lock closed before the card copy is made (the title's forced reads)
     // is then judged against it, not taken for a CPU write.
-    *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+    if rb.baseline.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+        *rb.hash.lock().unwrap_or_else(|e| e.into_inner()) = title_hash(&rb);
+    }
     let end = start + len;
     let mut map = objects_mut();
     let over: Vec<usize> = map.range(..end).rev().take_while(|(s, r)| *s + r.len > start).map(|(s, _)| *s).collect();
+    let mut retired = Vec::with_capacity(over.len());
     for s in over {
         if let Some(old) = map.remove(&s) {
             *old.lock_alive() = false;
             add(OVER, 1);
+            retired.push(old);
         }
     }
     map.insert(start, rb);
     ANY.store(true, Ordering::Release);
     drop(map);
+    // The last Arc can own large baseline and D3D12 readback allocations.
+    // Never destroy those while other threads are excluded from OBJECTS.
+    drop(retired);
     add(MADE + usize::from(coherent), 1);
     add(MADE_BYTES + usize::from(coherent), len as u64);
     tracing::debug!(
+        baseline_bytes = BASELINE_BYTES.load(Relaxed),
         start = format_args!("{start:#x}"),
         len,
         heap = if coherent { "coherent" } else { "write-combined" },
@@ -368,6 +490,8 @@ pub(crate) fn released(start: usize) -> bool {
     let mut map = objects_mut();
     let Some(rb) = map.remove(&start) else { return false };
     *rb.lock_alive() = false;
+    drop(map);
+    drop(rb);
     add(RELEASED, 1);
     true
 }
@@ -395,6 +519,104 @@ impl Writes {
     }
 }
 
+/// Subtract a newer CPU write from a pending GPU landing.
+fn subtract_write(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
+    if from >= to { return; }
+    let mut remaining = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges.drain(..) {
+        if b <= from || a >= to {
+            remaining.push((a, b));
+        } else {
+            if a < from { remaining.push((a, from)); }
+            if to < b { remaining.push((to, b)); }
+        }
+    }
+    *ranges = remaining;
+}
+
+#[cfg(test)]
+mod write_range_tests {
+    use super::{subtract_write, Baseline, UploadOrder};
+
+    #[test]
+    fn exact_reference_changes_only_the_declared_interval() {
+        let mut b = Baseline::from_bytes(&[1, 2, 3, 4]).unwrap();
+        b.0[1..3].copy_from_slice(&[8, 9]);
+        assert_eq!(b.hash(), *blake3::hash(&[1, 8, 9, 4]).as_bytes());
+        assert_ne!(b.hash(), *blake3::hash(&[0, 8, 9, 0]).as_bytes());
+    }
+
+    #[test]
+    fn staged_upload_protects_older_but_not_newer_copies() {
+        let mut order = UploadOrder::default();
+        let old = order.begin_copy();
+        let upload = order.stage(20, 40);
+        assert_eq!(&*order.landing_ranges(old, &[(0, 100)]), &[(0, 20), (40, 100)]);
+        let before_drain = order.begin_copy();
+        order.drain(upload);
+        let new = order.begin_copy();
+        assert_eq!(&*order.landing_ranges(before_drain, &[(0, 100)]), &[(0, 20), (40, 100)]);
+        assert_eq!(&*order.landing_ranges(new, &[(0, 100)]), &[(0, 100)]);
+        order.end_copy(old);
+        order.end_copy(before_drain);
+        assert!(order.writes.is_empty());
+        order.end_copy(new);
+    }
+
+    #[test]
+    fn recording_before_upload_drain_binds_to_execution_generation() {
+        let mut order = UploadOrder::default();
+        let old_flight = order.begin_copy();
+        let recorded = order.begin_copy();
+        let staged = order.stage(10, 30);
+        order.drain(staged);
+        let executing = order.rebind_copy(recorded);
+        assert_eq!(&*order.landing_ranges(executing, &[(0, 40)]), &[(0, 40)]);
+        assert_eq!(&*order.landing_ranges(old_flight, &[(0, 40)]), &[(0, 10), (30, 40)]);
+        order.stage(30, 40);
+        assert_eq!(&*order.landing_ranges(executing, &[(0, 40)]), &[(0, 30)]);
+        order.end_copy(old_flight);
+        order.end_copy(executing);
+    }
+
+    #[test]
+    fn discard_requires_a_single_full_lock() {
+        let mut order = UploadOrder::default();
+        order.open.insert((0, 40), 2);
+        assert!(!order.discard(0, 1, 40));
+        order.open.insert((0, 40), 1);
+        assert!(!order.discard(0, 1, 80));
+        assert!(order.discard(0, 1, 40));
+        assert_eq!(order.backing, 1);
+        assert!(!order.discard(0, 2, 40));
+    }
+
+    #[test]
+    fn open_window_is_protected_until_staging() {
+        let mut order = UploadOrder::default();
+        let old = order.begin_copy();
+        order.open.insert((10, 30), 1);
+        assert_eq!(&*order.landing_ranges(old, &[(0, 40)]), &[(0, 10), (30, 40)]);
+        let upload = order.stage(10, 30);
+        order.open.clear();
+        assert_eq!(&*order.landing_ranges(old, &[(0, 40)]), &[(0, 10), (30, 40)]);
+        order.drain(upload);
+        let new = order.begin_copy();
+        assert_eq!(&*order.landing_ranges(new, &[(0, 40)]), &[(0, 40)]);
+    }
+
+    #[test]
+    fn splits_landing() {
+        let mut ranges = vec![(0, 100), (120, 200)];
+        subtract_write(&mut ranges, 20, 40);
+        assert_eq!(ranges, vec![(0, 20), (40, 100), (120, 200)]);
+        subtract_write(&mut ranges, 80, 150);
+        assert_eq!(ranges, vec![(0, 20), (40, 80), (150, 200)]);
+        subtract_write(&mut ranges, 0, 200);
+        assert!(ranges.is_empty());
+    }
+}
+
 /// One object's ranges to copy behind a submission, sharing a read-back buffer.
 pub(super) struct Copy {
     rb: Arc<Readback>,
@@ -403,10 +625,20 @@ pub(super) struct Copy {
     buffer: ID3D12Resource,
     /// Sorted, joined ranges copied, as offsets in the object.
     ranges: Vec<(usize, usize)>,
+    /// Upload generation visible to the submission recording this copy.
+    generation: Option<u64>,
     /// A copy that only compares (the check): title memory's hash at a
     /// read, with the object's `seq` and `sent` then.
     #[cfg(feature = "diagnostics")]
     verify: Option<([u8; 32], u64, u64)>,
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        if let Some(generation) = self.generation {
+            self.rb.order.lock().unwrap_or_else(|e| e.into_inner()).end_copy(generation);
+        }
+    }
 }
 
 impl Copy {
@@ -418,7 +650,9 @@ impl Copy {
 /// A copy recorded behind a submission, landed once it has run.
 pub(crate) struct Back {
     copy: Copy,
+    /// Unique entry, removed even when the host list is reset or abandoned.
     ticket: Option<u64>,
+    submission: u64,
     /// The frame it was sent in.
     frame: u64,
 }
@@ -454,7 +688,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             if ranges.is_empty() {
                 continue;
             }
-            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
+            match writes.iter_mut().find(|(_, copy, _)| Arc::ptr_eq(copy, &shadow)) {
                 Some((_, _, merged)) => merged.extend(ranges),
                 None => writes.push((rb, shadow, ranges)),
             }
@@ -468,11 +702,21 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
         if !*rb.lock_alive() {
             continue;
         }
+        // Avoid allocating a readback for an already-replaced backing.
+        if rb.order.lock().unwrap_or_else(|e| e.into_inner()).backing != shadow.backing() {
+            continue;
+        }
         let Some(buffer) = rb.buffer(host, number) else {
             add(NO_BUFFER, 1);
             continue;
         };
+        let generation = {
+            let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+            if order.backing != shadow.backing() { continue; }
+            order.begin_copy()
+        };
         out.push(Copy {
+            generation: Some(generation),
             rb,
             shadow,
             buffer,
@@ -496,7 +740,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                 continue;
             };
             let len = rb.len;
-            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
+            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], generation: None, verify: Some(v) });
         }
     }
     out
@@ -527,7 +771,7 @@ pub(super) fn not_recorded(copies: &[Copy]) {
 
 /// `copies` are recorded behind the submission `last` ends, sent in
 /// `frame`: they land with it ([`land`]).
-pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
+pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64, submission: u64) {
     if copies.is_empty() {
         return;
     }
@@ -550,9 +794,22 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
             c.rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back((id, frame));
             Some(id)
         };
-        backs.push(Back { copy: c, frame, ticket });
+        backs.push(Back { copy: c, frame, ticket, submission });
     }
     last.defer_readback_backs(backs);
+}
+
+/// Copy commands are recorded before the submission drains its CPU
+/// uploads. Bind their generation after that drain, before execution.
+pub(crate) fn bind_submission(backs: &mut [Back], submission: u64) {
+    for back in backs.iter_mut().filter(|b| b.submission == submission) {
+        let c = &mut back.copy;
+        let Some(old) = c.generation else { continue };
+        let mut order = c.rb.order.lock().unwrap_or_else(|e| e.into_inner());
+        if order.backing == c.shadow.backing() {
+            c.generation = Some(order.rebind_copy(old));
+        }
+    }
 }
 
 /// The hash of the object's title memory now; `None` if not readable.
@@ -591,7 +848,7 @@ pub(crate) fn land(backs: Vec<Back>) {
             verify(c, v);
             continue;
         }
-        // Back::drop removes the exact ticket after landing or cancellation.
+        // Back::drop removes this exact ticket after landing (or cancellation).
         let waited = frame.saturating_sub(back.frame);
         add(LATENCY_FRAMES, waited);
         EVER[LATENCY_MOST].fetch_max(waited, Relaxed);
@@ -600,8 +857,14 @@ pub(crate) fn land(backs: Vec<Back>) {
             add(GONE, 1);
             continue;
         }
+        // Serialise staging snapshots with landing. An older copy must not
+        // overwrite a CPU upload staged after its submission was prepared.
+        let order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+        if order.backing != c.shadow.backing() { continue; }
+        let ranges = order.landing_ranges(c.generation.expect("non-verify copy"), &c.ranges);
+        if ranges.is_empty() { continue; }
         let mut data = std::ptr::null_mut();
-        let read = D3D12_RANGE { Begin: c.ranges[0].0, End: c.ranges.last().unwrap().1 };
+        let read = D3D12_RANGE { Begin: ranges[0].0, End: ranges.last().unwrap().1 };
         // SAFETY: our read-back buffer, written by the submission that has
         // run; the range lies inside it.
         if unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
@@ -610,31 +873,113 @@ pub(crate) fn land(backs: Vec<Back>) {
             continue;
         }
         rb.begin_land();
-        for &(from, to) in &c.ranges {
+        let mut baseline = rb.baseline.lock().unwrap_or_else(|e| e.into_inner());
+        let mut full_hash = None;
+        for &(from, to) in ranges.iter() {
             let at = rb.start + from;
             let len = to - from;
-            crate::watch::our_write(at, len, || {
-                // SAFETY: this interval lies in the mapped range and was copied by the GPU.
-                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
+            // SAFETY: this interval lies in the mapped GPU readback.
+            let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(from), len) };
+            let written = crate::watch::our_write(at, len, || {
+                crate::host::write_mapped(at as *mut u8, bytes.as_ptr(), len)
             });
+            if written {
+                if let Some(b) = baseline.as_mut() {
+                    b.0[from..to].copy_from_slice(bytes);
+                } else if from == 0 && to == rb.len {
+                    *baseline = Baseline::from_bytes(bytes);
+                    if baseline.is_none() { full_hash = Some(*blake3::hash(bytes).as_bytes()); }
+                }
+            } else {
+                // A failed/partial guest write cannot establish an exact reference.
+                *baseline = None;
+                full_hash = None;
+            }
         }
         // SAFETY: mapped above; nothing written.
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
-        // The whole object as the layer leaves it: what a lock's close and
-        // the check compare title memory with.
-        rb.finish_land(title_hash(rb));
+        // Never bless unrelated CPU changes by hashing all guest memory
+        // after a partial landing. The exact reference is updated only
+        // with bytes that actually landed.
+        rb.finish_land(full_hash);
+        drop(baseline);
         rb.landed_sent.fetch_max(back.frame.saturating_add(1), Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);
-        add(LANDED_BYTES, c.bytes());
+        add(LANDED_BYTES, ranges.iter().map(|&(from, to)| (to - from) as u64).sum());
+        drop(order);
     }
 }
 
 /// `bytes`, the object's title memory, went up to its card copy
 /// (`crate::shadow`'s uploads): what the layer left on the card.
-pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    rb.finish_upload(*blake3::hash(bytes).as_bytes());
+pub(crate) fn stage_upload(rb: &Readback, at: usize, into: &mut [u8]) -> u64 {
+    let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    let end = at + into.len();
+    // Read exactly the declared interval. The reference is updated with
+    // those bytes only; defer whole-object hashing until a read-lock check.
+    thread_local! {
+        static UPLOAD: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    UPLOAD.with(|scratch| {
+        let mut bytes = scratch.borrow_mut();
+        bytes.resize(into.len().min(HASH_CHUNK), 0);
+        let mut baseline = rb.baseline.lock().unwrap_or_else(|e| e.into_inner());
+        let full = at == 0 && end == rb.len;
+        if full && baseline.is_none() { *baseline = Baseline::new(rb.len); }
+        let need_hash = full && baseline.is_none();
+        let mut hasher = blake3::Hasher::new();
+        let mut readable = true;
+        for (i, dst) in into.chunks_mut(HASH_CHUNK).enumerate() {
+            let from = at + i * HASH_CHUNK;
+            let source = &mut bytes[..dst.len()];
+            if !crate::host::read_title((rb.start + from) as *const u8, source) {
+                readable = false;
+                break;
+            }
+            dst.copy_from_slice(source);
+            if let Some(b) = baseline.as_mut() { b.0[from..from + dst.len()].copy_from_slice(source); }
+            if need_hash { hasher.update(source); }
+        }
+        if !readable {
+            // Preserve the previous whole-range zero fallback, not a mix
+            // of valid prefix and unreadable suffix. Never read WC mapping.
+            into.fill(0);
+            if let Some(b) = baseline.as_mut() { b.0[at..end].fill(0); }
+            if need_hash {
+                hasher = blake3::Hasher::new();
+                bytes.fill(0);
+                let mut left = into.len();
+                while left != 0 {
+                    let n = left.min(HASH_CHUNK);
+                    hasher.update(&bytes[..n]);
+                    left -= n;
+                }
+            }
+        }
+        let hash = need_hash.then(|| *hasher.finalize().as_bytes());
+        // No exact reference and a partial upload: keep the hash unknown,
+        // never treat unuploaded bytes as synchronized.
+        rb.finish_upload_hash(hash);
+    });
+    order.stage(at, end)
+}
+
+/// The upload has been taken for a submission, before its lists run.
+pub(crate) fn upload_drained(rb: &Readback, backing: u64, generation: u64) {
+    let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    if order.backing == backing { order.drain(generation); }
+}
+
+/// The full explicit lock is already open. Reject all subsequent landings
+/// from the replaced allocation, including submissions recorded later.
+pub(crate) fn discard_backing(rb: &Readback, old: u64, next: u64) -> bool {
+    let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    if !order.discard(old, next, rb.len) { return false; }
+    rb.seq.fetch_add(2, Ordering::Release);
+    rb.landed_sent.store(0, Relaxed);
+    true
 }
 
 // ----- The title's locks -----
@@ -691,16 +1036,23 @@ pub(crate) fn locked(rb: &Readback, read: bool) {
 /// write, which goes up whole to the card ahead of the next submission.
 pub(crate) fn closing(rb: &Readback) {
     add(CLOSES, 1);
-    match rb.compare_seqlocked(|| title_hash(rb)) {
-        Compared::NotJudged => {
-            add(CLOSE_NOT_JUDGED, 1);
-            return;
+    // A landing cannot change the comparison reference between detecting
+    // a CPU write and protecting its range. Do not retain order over staging.
+    let range = (0, rb.len);
+    {
+        let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+        match rb.compare_seqlocked(|| title_hash(rb)) {
+            Compared::NotJudged => {
+                add(CLOSE_NOT_JUDGED, 1);
+                return;
+            }
+            Compared::Equal(_, _) => {
+                add(CLOSE_UNCHANGED, 1);
+                return;
+            }
+            Compared::Different { .. } => {}
         }
-        Compared::Equal(_, _) => {
-            add(CLOSE_UNCHANGED, 1);
-            return;
-        }
-        Compared::Different { .. } => {}
+        *order.open.entry(range).or_default() += 1;
     }
     add(CPU_WRITES, 1);
     add(CPU_WRITE_BYTES, rb.len as u64);
@@ -712,6 +1064,81 @@ pub(crate) fn closing(rb: &Readback) {
     if !crate::shadow::readback_written(rb) {
         add(CPU_WRITES_NO_COPY, 1);
     }
+    let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    close_window(&mut order, range);
+}
+
+fn lock_range(rb: &Readback, address: usize, size: usize) -> Option<(usize, usize)> {
+    let from = address.checked_sub(rb.start)?;
+    let to = from.checked_add(size)?;
+    (from < to && to <= rb.len).then_some((from, to))
+}
+
+/// An explicit write window is protected before returning its pointer to
+/// the title, not merely when the upload is eventually staged.
+pub(crate) fn opening_write(rb: &Readback, address: usize, size: usize) {
+    let Some(range) = lock_range(rb, address, size) else { return };
+    let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    *order.open.entry(range).or_default() += 1;
+}
+
+/// Explicit CPU write windows, including read-write, are protected from
+/// older GPU landings until staging. Read-write can be a read only in
+/// practice: avoid uploading when an exact reference proves no change.
+pub(crate) fn closing_write(rb: &Readback, address: usize, size: usize, read_write: bool) {
+    let Some(range) = lock_range(rb, address, size) else { closing(rb); return };
+    let unchanged = {
+        let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+        if !order.open.contains_key(&range) {
+            drop(order);
+            closing(rb);
+            return;
+        }
+        let unchanged = read_write && range_matches_baseline(rb, range);
+        if unchanged { close_window(&mut order, range); }
+        unchanged
+    };
+    if unchanged {
+        add(CLOSES, 1);
+        add(CLOSE_UNCHANGED, 1);
+        return;
+    }
+    add(CLOSES, 1);
+    add(CPU_WRITES, 1);
+    add(CPU_WRITE_BYTES, size as u64);
+    #[cfg(feature = "diagnostics")]
+    rb.cpu_writes.fetch_add(1, Relaxed);
+    if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        add(CPU_WRITES_IN_AIR, 1);
+    }
+    // Leave the active window in place until its staging snapshot has
+    // installed the generation. Do not hold order across OWNED_SENDS.
+    if !crate::shadow::readback_written_range(rb, Some((address, size))) {
+        add(CPU_WRITES_NO_COPY, 1);
+    }
+    let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    close_window(&mut order, range);
+}
+
+fn close_window(order: &mut UploadOrder, range: (usize, usize)) {
+    if let Some(n) = order.open.get_mut(&range) {
+        *n -= 1;
+        if *n == 0 { order.open.remove(&range); }
+    }
+}
+
+/// Caller holds order, preventing a landing or upload from changing the
+/// reference while this bounded comparison runs. No heap allocation.
+fn range_matches_baseline(rb: &Readback, (from, to): (usize, usize)) -> bool {
+    let baseline = rb.baseline.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = baseline.as_ref() else { return false };
+    let mut scratch = [0u8; 4096];
+    for (i, expected) in b.0[from..to].chunks(scratch.len()).enumerate() {
+        let at = rb.start + from + i * scratch.len();
+        let bytes = &mut scratch[..expected.len()];
+        if !crate::host::read_title(at as *const u8, bytes) || bytes != expected { return false; }
+    }
+    true
 }
 
 // ----- The check -----

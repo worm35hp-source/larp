@@ -392,6 +392,7 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         #[cfg(feature = "diagnostics")]
         coherent: true,
         alive: Mutex::new(true),
+        order: Mutex::default(),
         #[cfg(feature = "diagnostics")]
         copy: Mutex::new(Weak::new()),
         buffers: Mutex::default(),
@@ -400,6 +401,7 @@ fn test_readback(buf: &[u8]) -> Arc<Readback> {
         sent: AtomicU64::new(0),
         seq: AtomicU64::new(0),
         hash: Mutex::new(Some(*blake3::hash(buf).as_bytes())),
+        baseline: Mutex::new(None),
         #[cfg(feature = "diagnostics")]
         landings: AtomicU64::new(0),
         #[cfg(feature = "diagnostics")]
