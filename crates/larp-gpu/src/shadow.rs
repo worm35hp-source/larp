@@ -3827,6 +3827,10 @@ pub(crate) fn taken_written_range(start: u64, range: Option<(usize, usize)>) -> 
 /// its copy ahead of the next submission, or when the copy is made if it is
 /// not yet. True if it went up now.
 pub(crate) fn readback_written(start: u64) -> bool {
+    readback_written_range(start, None)
+}
+
+pub(crate) fn readback_written_range(start: u64, range: Option<(usize, usize)>) -> bool {
     let shadow = {
         let mut map = buffers_mut();
         let Some(entry) = map.range_mut((start, 0)..=(start, usize::MAX)).map(|(_, e)| e).find(|e| e.taken) else {
@@ -3840,7 +3844,11 @@ pub(crate) fn readback_written(start: u64) -> bool {
             }
         }
     };
-    owned_upload(&shadow, Upload::Readback);
+    if let Some((address, size)) = range {
+        owned_upload_range(&shadow, address, size);
+    } else {
+        owned_upload(&shadow, Upload::Readback);
+    }
     true
 }
 
@@ -4008,15 +4016,14 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
 
 /// Queue a bounded CPU write without replacing unrelated GPU bytes.
 fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) {
+    let fallback = if shadow.readback.is_some() { Upload::Readback } else { Upload::Written };
     let Some(at) = (address as u64).checked_sub(shadow.start) else {
-        owned_upload(shadow, Upload::Written);
+        owned_upload(shadow, fallback);
         return;
     };
     let len = size as u64;
-    if len == 0 || at.checked_add(len).is_none_or(|end| end > shadow.len)
-        || shadow.readback.is_some()
-    {
-        owned_upload(shadow, Upload::Written);
+    if len == 0 || at.checked_add(len).is_none_or(|end| end > shadow.len) {
+        owned_upload(shadow, fallback);
         return;
     }
     let mut made = None;
@@ -4026,16 +4033,37 @@ fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) {
             Ok(piece) => {
                 let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
                 let into = unsafe { std::slice::from_raw_parts_mut(data, size) };
-                if !crate::host::read_title(address as *const u8, into) {
-                    into.fill(0);
-                }
-                if let Some(object) = &shadow.uploaded {
-                    crate::bufobj::sent_range(object, at as usize, into);
+                let readback_generation = if let Some(rb) = &shadow.readback {
+                    Some(crate::copyback::readbacks::stage_upload(rb, at as usize, into))
                 } else {
-                    OWNED_UPLOADS[2].fetch_add(1, Ordering::Relaxed);
-                    OWNED_UPLOADS[3].fetch_add(len, Ordering::Relaxed);
-                }
-                sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at, len, arena, readback_generation: None });
+                    if let Some(object) = &shadow.uploaded {
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            // Hash normal RAM, not the write-combined upload mapping.
+                            let mut beside = vec![0u8; size];
+                            if !crate::host::read_title(address as *const u8, &mut beside) {
+                                beside.fill(0);
+                            }
+                            into.copy_from_slice(&beside);
+                            crate::bufobj::sent_range(object, at as usize, &beside);
+                        }
+                        #[cfg(not(feature = "diagnostics"))]
+                        {
+                            if !crate::host::read_title(address as *const u8, into) {
+                                into.fill(0);
+                            }
+                            crate::bufobj::sent_range(object, at as usize, into);
+                        }
+                    } else {
+                        if !crate::host::read_title(address as *const u8, into) {
+                            into.fill(0);
+                        }
+                        OWNED_UPLOADS[2].fetch_add(1, Ordering::Relaxed);
+                        OWNED_UPLOADS[3].fetch_add(len, Ordering::Relaxed);
+                    }
+                    None
+                };
+                sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, at, len, arena, readback_generation });
                 OWNED_WAITING.store(true, Ordering::Release);
                 drop(sends);
                 drop(made);
@@ -4110,7 +4138,7 @@ fn owned_upload_held(
             // A readback object: what goes up is what the layer left on the
             // card, hashed beside (the upload memory is write-combined).
             if let Some(rb) = &shadow.readback {
-                readback_generation = Some(crate::copyback::readbacks::stage_upload(rb, into));
+                readback_generation = Some(crate::copyback::readbacks::stage_upload(rb, 0, into));
             } else if !crate::host::read_title(shadow.start as *const u8, into) {
                 // A page not readable reads as zeros.
                 into.fill(0);
