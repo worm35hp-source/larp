@@ -9688,7 +9688,6 @@ impl Host {
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
         };
         let mut pieces: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
-        let mut total = 0u64;
         if let Some((differs, dwords)) = differs {
             // SAFETY: the mapping of the results. The compares of these
             // plans have run, and their dwords are given to no other plan
@@ -9715,13 +9714,35 @@ impl Host {
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && seen.insert((copy, lo, hi)) {
-                            pieces.push((r.shadow.clone(), lo, hi, total));
-                            total += (hi - lo) as u64;
+                            pieces.push((r.shadow.clone(), lo, hi, 0));
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
             }
+        }
+        // The fallback fetch takes one current snapshot behind the same
+        // queue fence for every range. Join overlapping intervals of the
+        // same resource before assigning offsets: exact-range dedup alone
+        // still reads overlapping bytes twice across flights. Do not join
+        // merely adjacent pieces (keep the CPU merge scratch bounded).
+        pieces.sort_unstable_by_key(|(shadow, lo, hi, _)| (std::sync::Arc::as_ptr(shadow) as usize, *lo, *hi));
+        let mut used = 0;
+        for i in 0..pieces.len() {
+            if used != 0 && std::sync::Arc::ptr_eq(&pieces[used - 1].0, &pieces[i].0)
+                && pieces[i].1 < pieces[used - 1].2 {
+                let hi = pieces[i].2;
+                pieces[used - 1].2 = pieces[used - 1].2.max(hi);
+            } else {
+                pieces.swap(used, i);
+                used += 1;
+            }
+        }
+        pieces.truncate(used);
+        let mut total = 0u64;
+        for (_, lo, hi, at) in &mut pieces {
+            *at = total;
+            total += (*hi - *lo) as u64;
         }
         if pieces.is_empty() {
             if inflight_fetch() {
