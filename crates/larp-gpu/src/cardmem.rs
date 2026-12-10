@@ -192,6 +192,57 @@ pub(crate) fn last_figures() -> Option<Figures> {
     LOOK.try_lock().ok()?.figures
 }
 
+/// Experimental, reversible placement of idle registered buffer copies.
+static ADAPTIVE_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn ask_adaptive_buffers(enabled: bool) {
+    ADAPTIVE_BUFFERS.store(enabled, Relaxed);
+}
+
+pub(crate) fn adaptive_buffers() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| std::env::var("LARP_ADAPTIVE_BUFFERS").ok()
+        .and_then(|v| match v.trim().to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Some(true),
+            "0" | "off" | "false" | "no" => Some(false),
+            _ => None,
+        })).unwrap_or_else(|| ADAPTIVE_BUFFERS.load(Relaxed))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum BufferPressure { Trim(u64), Hold, Grow(u64) }
+
+/// Hysteresis: reserve room for texture streaming, and require a wider
+/// margin before moving a hot RAM buffer back onto the card.
+pub(crate) fn buffer_pressure(f: Figures) -> BufferPressure {
+    let used = f.used.saturating_add(PLACED_SINCE.load(Relaxed));
+    buffer_pressure_at(used, f.target(), f.reserve())
+}
+
+fn buffer_pressure_at(used: u64, target: u64, reserve: u64) -> BufferPressure {
+    let high = target.saturating_sub(reserve);
+    let low = high.saturating_sub(reserve).saturating_sub(128 << 20);
+    if used > high {
+        BufferPressure::Trim(used - high)
+    } else if used < low {
+        BufferPressure::Grow(low - used)
+    } else {
+        BufferPressure::Hold
+    }
+}
+
+#[cfg(test)]
+mod adaptive_tests {
+    use super::*;
+    #[test]
+    fn hysteresis_keeps_middle_band_stable() {
+        let mib = 1u64 << 20;
+        assert_eq!(buffer_pressure_at(7500*mib, 7680*mib, 512*mib), BufferPressure::Trim(332*mib));
+        assert_eq!(buffer_pressure_at(7000*mib, 7680*mib, 512*mib), BufferPressure::Hold);
+        assert_eq!(buffer_pressure_at(6200*mib, 7680*mib, 512*mib), BufferPressure::Grow(328*mib));
+    }
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
