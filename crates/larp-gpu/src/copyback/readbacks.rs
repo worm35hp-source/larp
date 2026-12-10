@@ -392,6 +392,7 @@ impl Writes {
 }
 
 /// Subtract a newer CPU write from a pending GPU landing.
+#[cfg(test)]
 fn subtract_write(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
     if from >= to { return; }
     let mut remaining = Vec::with_capacity(ranges.len());
@@ -715,21 +716,11 @@ pub(crate) fn closing(rb: &Readback) {
     }
 }
 
-/// Explicit write-only lock: avoid hashing the entire object just to
-/// discover a write. Keep the existing full upload and hash bookkeeping
-/// until partial readback landings can be ordered against CPU writes.
+/// Until range-aware uploads are available, preserve the normal change
+/// detection for explicit writes too. A write-only lock does not prove
+/// that the entire readback resource was overwritten.
 pub(crate) fn closing_write(rb: &Readback) {
-    add(CLOSES, 1);
-    add(CPU_WRITES, 1);
-    add(CPU_WRITE_BYTES, rb.len as u64);
-    #[cfg(feature = "diagnostics")]
-    rb.cpu_writes.fetch_add(1, Relaxed);
-    if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-        add(CPU_WRITES_IN_AIR, 1);
-    }
-    if !crate::shadow::readback_written(rb.start as u64) {
-        add(CPU_WRITES_NO_COPY, 1);
-    }
+    closing(rb);
 }
 
 // ----- The check -----
