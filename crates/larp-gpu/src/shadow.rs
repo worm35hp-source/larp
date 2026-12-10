@@ -1873,7 +1873,12 @@ pub(crate) fn adapt_registered_buffers(pressure: crate::cardmem::BufferPressure)
                 if old.carded() {
                     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&old));
                 }
+                // try_unwrap consumed the previous Arc allocation, so
+                // invalidate memoized weak references even when retaining
+                // the same physical GPU backing.
                 entry.shadow = Some(old);
+                OPENED.fetch_add(1, Ordering::Release);
+                crate::descriptor::stage::changed(key.0, entry.end);
                 continue;
             }
             if old.uploaded.is_some() && let Some(object) = &entry.object {
@@ -5343,9 +5348,15 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // submission, queued before another thread can find the copy
             // ([`first_sends`]).
             let first = copy.uploaded.is_some() || (entry.taken && entry.upload && copy.taken);
-            let sends = if first && !no_memory {
+            let sends = if first {
                 match first_sends(copy.len, &mut upload) {
-                    Ok(sends) => Some(sends),
+                    Ok(sends) => {
+                        // Even after allocation failed, another producer or
+                        // a completed fence may have supplied an arena.
+                        no_memory = false;
+                        Some(sends)
+                    }
+                    Err(_) if no_memory => None,
                     Err(want) => {
                         // Nothing stored: both locks let go while it is made.
                         drop(map);
@@ -5397,13 +5408,16 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 if !wanted_ram && !on_card { entry.prefer_ram = true; }
                 note_adaptive(if on_card { 6 } else { 4 }, copy.len.next_multiple_of(1 << 16));
             }
+            // A recording thread can dirty this copy as soon as BUFFERS
+            // is unlocked. Register it with the submitter before publication,
+            // just as promotion registers its mirror before it is visible.
+            if copy.card.is_some() {
+                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
+            }
             entry.shadow = Some(copy.clone());
             drop(map);
             if let Some((sends, piece)) = sends {
                 owned_upload_held(sends, piece, &copy, Upload::First);
-            }
-            if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             note_small(&copy);
             return Some(copy);
