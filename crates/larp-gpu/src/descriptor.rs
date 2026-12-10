@@ -2040,20 +2040,24 @@ mod tests {
 
     #[test]
     fn heap_storage_outlives_the_console_object_and_keys_are_not_reused() {
-        let old = super::test_view_heap();
+        let mut old = super::test_view_heap();
+        // The fake address is used only for registry lookup, not memory access.
+        let start = u64::MAX - 4095;
+        super::Arc::get_mut(&mut old.storage).unwrap().start = start;
         let key = old.key();
         let pinned = old.retain_storage();
         let weak = super::Arc::downgrade(&pinned);
-        // The fake address is used only for registry lookup, not memory access.
-        let start = u64::MAX - 4095;
         {
             let mut heaps = super::SHADER_HEAPS.write().unwrap();
             heaps.push(super::HeapRange {
                 start, end: start + 32, key, published: true, storage: weak.clone(),
             });
         }
-        assert!(super::shader_slot(start).is_none()); // fake storage's own base is 0
+        let (found, index) = super::shader_slot(start).unwrap();
+        assert_eq!((found.key(), index), (key, 0));
+        drop(found);
         drop(old);
+        assert!(super::shader_slot(start).is_none());
         assert!(weak.upgrade().is_some());
         {
             let heaps = super::SHADER_HEAPS.read().unwrap();

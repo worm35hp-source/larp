@@ -362,6 +362,34 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn rebound_heap_storage_is_retained_once_until_list_completion() {
+    let old = crate::descriptor::test_view_heap();
+    let new = crate::descriptor::test_view_heap();
+    let old_key = old.key();
+    let new_key = new.key();
+    let old_storage = std::sync::Arc::downgrade(&old.retain_storage());
+    let new_storage = std::sync::Arc::downgrade(&new.retain_storage());
+    let mut state = State::default();
+    let old_this = std::ptr::from_ref(old.as_ref()).cast();
+    let new_this = std::ptr::from_ref(new.as_ref()).cast();
+    state.set_heaps(&[old_this]);
+    state.set_heaps(&[old_this]);
+    state.set_heaps(&[new_this]);
+    assert_eq!(state.heaps[0], new_key);
+    assert_eq!(state.used_heaps.iter().filter(|h| h.key() == old_key).count(), 1);
+    drop(old);
+    drop(new);
+    assert!(old_storage.upgrade().is_some());
+    assert!(new_storage.upgrade().is_some());
+    state.tables_done();
+    assert!(old_storage.upgrade().is_none());
+    assert!(new_storage.upgrade().is_some()); // still the bound heap
+    state.clear();
+    assert!(new_storage.upgrade().is_none());
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -842,6 +870,7 @@ impl State {
         // The staged slots its lists named may be given back.
         self.live.end();
         if self.tables_gone && self.dynamic.is_empty() {
+            self.used_heaps.clear();
             return;
         }
         if self.tables_gone {
