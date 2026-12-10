@@ -212,6 +212,13 @@ const LEFTS: usize = 3;
 /// now on (taken, with whether it has initial data); else, with the
 /// class's rule of `crate::bufobj` holding, it is that object's
 /// registration.
+static ASKED_COHERENT_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Startup setting for experimental coherent heap ownership.
+pub fn ask_coherent_taken(enabled: bool) {
+    ASKED_COHERENT_TAKEN.store(enabled, Relaxed);
+}
+
 pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered {
     use crate::shadow::Registered;
     let Some(mut c) = CREATING.with(Cell::get) else { return Registered::Mirrored };
@@ -243,7 +250,7 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     // allocations. Opt-in until CPU access and release paths are validated.
     static COHERENT_TAKEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let coherent_taken = || {
-        *COHERENT_TAKEN.get_or_init(|| std::env::var("LARP_COHERENT_TAKEN").is_ok_and(|v| v == "1"))
+        *COHERENT_TAKEN.get_or_init(|| std::env::var("LARP_COHERENT_TAKEN").map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")).unwrap_or_else(|_| ASKED_COHERENT_TAKEN.load(Relaxed)))
             && crate::regions::in_coherent(start, len)
     };
     let candidate = c.allocates
