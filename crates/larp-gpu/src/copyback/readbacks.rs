@@ -56,6 +56,8 @@ struct UploadOrder {
     drained: u64,
     writes: Vec<(u64, usize, usize)>,
     copies: BTreeMap<u64, usize>,
+    /// Explicit Discard/NoOverwrite locks currently held by the title.
+    open: BTreeMap<(usize, usize), usize>,
 }
 impl UploadOrder {
     fn stage(&mut self, from: usize, to: usize) -> u64 {
@@ -84,6 +86,9 @@ impl UploadOrder {
     }
     fn landing_ranges<'a>(&self, generation: u64, ranges: &'a [(usize, usize)]) -> std::borrow::Cow<'a, [(usize, usize)]> {
         let mut result = std::borrow::Cow::Borrowed(ranges);
+        for &(from, to) in self.open.keys() {
+            subtract_write(result.to_mut(), from, to);
+        }
         for &(_, from, to) in self.writes.iter().filter(|&&(g, _, _)| g > generation) {
             subtract_write(result.to_mut(), from, to);
         }
@@ -473,6 +478,20 @@ mod write_range_tests {
     }
 
     #[test]
+    fn open_window_is_protected_until_staging() {
+        let mut order = UploadOrder::default();
+        let old = order.begin_copy();
+        order.open.insert((10, 30), 1);
+        assert_eq!(&*order.landing_ranges(old, &[(0, 40)]), &[(0, 10), (30, 40)]);
+        let upload = order.stage(10, 30);
+        order.open.clear();
+        assert_eq!(&*order.landing_ranges(old, &[(0, 40)]), &[(0, 10), (30, 40)]);
+        order.drain(upload);
+        let new = order.begin_copy();
+        assert_eq!(&*order.landing_ranges(new, &[(0, 40)]), &[(0, 40)]);
+    }
+
+    #[test]
     fn splits_landing() {
         let mut ranges = vec![(0, 100), (120, 200)];
         subtract_write(&mut ranges, 20, 40);
@@ -714,15 +733,18 @@ pub(crate) fn land(backs: Vec<Back>) {
 
 /// `bytes`, the object's title memory, went up to its card copy
 /// (`crate::shadow`'s uploads): what the layer left on the card.
-pub(crate) fn stage_upload(rb: &Readback, into: &mut [u8]) -> u64 {
+pub(crate) fn stage_upload(rb: &Readback, at: usize, into: &mut [u8]) -> u64 {
     let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    let end = at + into.len();
+    // Keep the whole-title hash for the implicit CPU writes made even
+    // under mode-1 read locks. Only the declared interval goes to VRAM.
     let mut beside = vec![0u8; rb.len];
     if !crate::host::read_title(rb.start as *const u8, &mut beside) {
         beside.fill(0);
     }
-    into.copy_from_slice(&beside);
+    into.copy_from_slice(&beside[at..end]);
     rb.finish_upload(*blake3::hash(&beside).as_bytes());
-    order.stage(0, rb.len)
+    order.stage(at, end)
 }
 
 /// The upload has been taken for a submission, before its lists run.
@@ -807,11 +829,46 @@ pub(crate) fn closing(rb: &Readback) {
     }
 }
 
-/// Until range-aware uploads are available, preserve the normal change
-/// detection for explicit writes too. A write-only lock does not prove
-/// that the entire readback resource was overwritten.
-pub(crate) fn closing_write(rb: &Readback) {
-    closing(rb);
+fn lock_range(rb: &Readback, address: usize, size: usize) -> Option<(usize, usize)> {
+    let from = address.checked_sub(rb.start)?;
+    let to = from.checked_add(size)?;
+    (from < to && to <= rb.len).then_some((from, to))
+}
+
+/// An explicit write window is protected before returning its pointer to
+/// the title, not merely when the upload is eventually staged.
+pub(crate) fn opening_write(rb: &Readback, address: usize, size: usize) {
+    let Some(range) = lock_range(rb, address, size) else { return };
+    let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    *order.open.entry(range).or_default() += 1;
+}
+
+/// Explicit Discard/NoOverwrite: send the declared window only. Unknown
+/// or unmatched locks retain the existing whole-object change detection.
+pub(crate) fn closing_write(rb: &Readback, address: usize, size: usize) {
+    let Some(range) = lock_range(rb, address, size) else { closing(rb); return };
+    if !rb.order.lock().unwrap_or_else(|e| e.into_inner()).open.contains_key(&range) {
+        closing(rb);
+        return;
+    }
+    add(CLOSES, 1);
+    add(CPU_WRITES, 1);
+    add(CPU_WRITE_BYTES, size as u64);
+    #[cfg(feature = "diagnostics")]
+    rb.cpu_writes.fetch_add(1, Relaxed);
+    if !rb.in_air.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        add(CPU_WRITES_IN_AIR, 1);
+    }
+    // Leave the active window in place until its staging snapshot has
+    // installed the generation. Do not hold order across OWNED_SENDS.
+    if !crate::shadow::readback_written_range(rb.start as u64, Some((address, size))) {
+        add(CPU_WRITES_NO_COPY, 1);
+    }
+    let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = order.open.get_mut(&range) {
+        *n -= 1;
+        if *n == 0 { order.open.remove(&range); }
+    }
 }
 
 // ----- The check -----
