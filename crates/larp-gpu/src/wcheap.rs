@@ -714,6 +714,10 @@ pub fn locked(lock: Lock) {
         crate::copyback::readbacks::locked(&rb, matches!(lock.mode, 1 | 3));
         if matches!(lock.mode, 4 | 5) {
             crate::copyback::readbacks::opening_write(&rb, lock.ptr, lock.size);
+            if lock.mode == 4 && lock.ptr == rb.start && lock.size == rb.len
+                && lock.resource.is_some_and(|r| r.owned_here() && !r.texture()) {
+                crate::shadow::discard_taken(rb.start, rb.len, Some(&rb));
+            }
         }
         return;
     }
@@ -772,9 +776,16 @@ pub fn locked(lock: Lock) {
         }
     }
     let mut open = open();
+    let exclusive = lock.mode == 4 && !open.range(..end).any(|(_, v)| v.end > lock.ptr);
     let entry = open.entry(lock.ptr).or_insert(Open { end, openers: 0 });
     entry.end = entry.end.max(end);
     entry.openers += 1;
+    drop(open);
+    if exclusive && let Some(resource) = lock.resource
+        && resource.owned_here() && !resource.texture() && is_taken(&resource)
+        && lock.ptr == resource.memory && lock.size == resource.len {
+        crate::shadow::discard_taken(resource.memory, resource.len, None);
+    }
 }
 
 /// The buffer object of `crate::bufobj`'s class that `lock` is on: the
