@@ -4989,7 +4989,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         }
     }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
-    let mapped = window_mapped_for(len);
+    // Placement only: retain all refresh, snapshot and copy-back paths.
+    // Read-only classification is opt-in until tested on real workloads.
+    static CLASSIFIED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let classified = *CLASSIFIED.get_or_init(|| {
+        let enabled = std::env::var("LARP_CVV_POLICY").ok().as_deref() == Some("classified");
+        tracing::info!(enabled, "classified loose CVV placement");
+        enabled
+    });
+    let mapped = if !classified || crate::regions::cvv_read_only_window(start as usize, len as usize) {
+        window_mapped_for(len)
+    } else {
+        None
+    };
     let is_mapped = mapped.is_some();
     let (buffer, data) = match mapped {
         Some(made) => made,
