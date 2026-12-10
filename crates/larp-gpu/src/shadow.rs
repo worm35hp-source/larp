@@ -1702,7 +1702,7 @@ pub(crate) fn let_go_idle() {
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         // With the card's memory at its target, a window whose copy is in
         // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used.saturating_add(f.reserve()) >= f.target());
         let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
         let idle: Vec<(u64, u64)> = map
             .iter()
@@ -1714,6 +1714,9 @@ pub(crate) fn let_go_idle() {
                     && Arc::strong_count(s) == 1
                     && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
+                    && s.pending.try_lock().is_ok_and(|p| p.is_empty())
+                    && s.flights.try_lock().is_ok_and(|f| f.0.is_empty())
+                    && s.card.as_ref().is_none_or(|c| c.dirty.try_lock().is_ok_and(|d| d.is_empty()))
             })
             .map(|(key, _)| *key)
             .collect();
@@ -1730,7 +1733,8 @@ pub(crate) fn let_go_idle() {
             let quiet = crate::host::long_ago(old.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
                 && crate::host::references(&old.buffer) == 1
                 && old.pending.try_lock().is_ok_and(|p| p.is_empty())
-                && old.flights.try_lock().is_ok_and(|f| f.0.is_empty());
+                && old.flights.try_lock().is_ok_and(|f| f.0.is_empty())
+                && old.card.as_ref().is_none_or(|c| c.dirty.try_lock().is_ok_and(|d| d.is_empty()));
             let old = Arc::new(old);
             if quiet {
                 gone.push(old);
@@ -1739,6 +1743,7 @@ pub(crate) fn let_go_idle() {
                 if old.card.is_some() {
                     CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&old));
                 }
+                crate::descriptor::stage::changed(old.start, old.start + old.len);
                 map.insert(key, old);
             }
         }
@@ -4760,6 +4765,14 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             } else {
                 None
             };
+            // Do not publish a backing whose required initial CPU
+            // upload failed. A later lookup may retry allocation.
+            if first && no_memory {
+                drop(map);
+                no_upload(&copy);
+                lost(copy);
+                return None;
+            }
             if let Some(object) = &copy.uploaded {
                 object.first_use();
             }
