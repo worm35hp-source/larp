@@ -253,11 +253,12 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    let remaining = (f.budget / 10 * 8).saturating_sub(f.used);
+    // Recording threads allocate independently. Reserve budget atomically
+    // so two candidates cannot both spend the same remaining capacity.
+    PLACED_SINCE.fetch_update(Relaxed, Relaxed, |placed| {
+        placed.checked_add(bytes).filter(|&next| next <= remaining)
+    }).is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
