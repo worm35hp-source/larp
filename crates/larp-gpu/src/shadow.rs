@@ -506,12 +506,23 @@ mod cvv_budget_tests {
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
     let mut out = Vec::new();
-    let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+    // Only the registry snapshot needs CARDED. Process per-window dirty
+    // and sent ranges outside it, and keep the last Arc's drop outside it.
+    let live = {
+        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(carded.len());
+        carded.retain(|weak| {
+            if let Some(shadow) = weak.upgrade() {
+                live.push(shadow);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    };
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    carded.retain(|weak| {
-        let Some(shadow) = weak.upgrade() else {
-            return false;
-        };
+    for shadow in live {
         let ranges = shadow
             .card
             .as_ref()
@@ -527,8 +538,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         if !ranges.is_empty() {
             out.push((shadow, ranges));
         }
-        true
-    });
+    }
     out
 }
 
@@ -4849,6 +4859,11 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
+            // Once the entry is visible, another thread can record a
+            // refresh against it. Publish the card dirty registry first.
+            if copy.card.is_some() {
+                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
+            }
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
@@ -4858,9 +4873,6 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             if let Some(old) = old {
                 crate::host::retire(old);
-            }
-            if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             note_small(&copy);
             return Some(copy);
@@ -5135,8 +5147,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     }
     // Allocate and initialize outside LOOSE. Relay may initialize CARD_WORK
     // and allocate through the driver, while other threads need LOOSE.
-    // Recheck the window key at publication; a racing winner stays canonical.
+    // Serialize only misses with the same window stripe, to avoid duplicate
+    // large GPU/RAM allocations when recording threads ask concurrently.
     drop(map);
+    static MAKING: [Mutex<()>; 64] = [const { Mutex::new(()) }; 64];
+    let _making = MAKING[((start / WINDOW) % MAKING.len() as u64) as usize]
+        .lock().unwrap_or_else(|e| e.into_inner());
+    {
+        let map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(winner) = map.get(&(start, len)) {
+            note(winner);
+            return Some(winner.clone());
+        }
+    }
     // Mapped in the card's memory, with room (`WINDOW_MAPPED_MOST`).
     // Placement only: retain all refresh, snapshot and copy-back paths.
     // Read-only classification is opt-in until tested on real workloads.
