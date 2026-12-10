@@ -214,6 +214,11 @@ impl Object {
     /// made again at their next use (`crate::descriptor::stage`), whose
     /// lookup gives them its mirrored copy.
     pub(crate) fn leave(&self, why: Leave) {
+        // The transition is permanent. Avoid a locked RMW on repeated declarations
+        // from stale views; the CAS still arbitrates concurrent first departures.
+        if self.left.load(Relaxed) != 0 {
+            return;
+        }
         if self.left.compare_exchange(0, why as u8, Relaxed, Relaxed).is_err() {
             return;
         }
