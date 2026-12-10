@@ -83,6 +83,10 @@ pub(crate) struct Shadow {
     /// outside buffers nothing asked for in a while, and nothing holds, is
     /// let go ([`let_go_idle`]).
     used: AtomicU64,
+    /// Packed frame stamp and recent distinct-frame use count.
+    placement_heat: AtomicU64,
+    /// A GPU-written buffer is not assumed reconstructible from title RAM.
+    ever_gpu_write: std::sync::atomic::AtomicBool,
     /// The lowest and highest title address asked for in the copy (a
     /// window is 4 MiB whatever was asked: measured for the memory line).
     asked: [AtomicU64; 2],
@@ -1696,6 +1700,126 @@ pub(crate) fn let_go_idle() {
     }
 }
 
+/// The count is advanced at most once per frame, and reset after an idle
+/// gap. Ignore late notes from another recording thread.
+fn heat_next(old: u64, frame: u64) -> Option<u64> {
+    let last = old >> 8;
+    if frame <= last { return None; }
+    let count = if last != 0 && frame - last <= 4 {
+        (old & 255).saturating_add(1).min(255)
+    } else { 1 };
+    Some((frame << 8) | count)
+}
+
+#[cfg(test)]
+mod placement_heat_tests {
+    use super::heat_next;
+    #[test]
+    fn counts_distinct_recent_frames() {
+        let a = heat_next(0, 10).unwrap();
+        assert_eq!(heat_next(a, 10), None);
+        assert_eq!(heat_next(a, 9), None);
+        assert_eq!(heat_next(a, 12).unwrap() & 255, 2);
+        assert_eq!(heat_next(a, 20).unwrap() & 255, 1);
+    }
+}
+
+/// Each sweep has bounded scan, release count and bytes. A cold backing
+/// is retired only if the table owns the last strong Arc and last GPU
+/// resource reference, never by waiting on an active submission.
+pub(crate) fn adapt_registered_buffers() {
+    use crate::cardmem::BufferPressure;
+    use std::ops::Bound::{Excluded, Unbounded};
+    if !crate::cardmem::adaptive_buffers() { return; }
+    let Some(f) = crate::cardmem::figures() else { return };
+    let (trim, budget) = match crate::cardmem::buffer_pressure(f) {
+        BufferPressure::Trim(n) => (true, n.min(256 << 20)),
+        BufferPressure::Grow(n) => (false, n.min(128 << 20)),
+        BufferPressure::Hold => return,
+    };
+    if !trim && !crate::host::host_ram_ok() { return; }
+    static CURSOR: Mutex<Option<(u64, usize)>> = Mutex::new(None);
+    let mut candidates = Vec::new();
+    {
+        let Ok(map) = BUFFERS.try_read() else { return };
+        let Ok(mut cursor) = CURSOR.try_lock() else { return };
+        let mut scanned = 0;
+        let mut last = None;
+        let bounds = cursor.map_or((Unbounded, Unbounded), |k| (Excluded(k), Unbounded));
+        for (&key, entry) in map.range(bounds).take(2048) {
+            scanned += 1;
+            last = Some(key);
+            let Some(copy) = &entry.shadow else { continue };
+            if entry.taken || entry.object.as_ref().is_some_and(|o| !o.rebuildable())
+                || !copy.adaptive_kind() || Arc::strong_count(copy) != 1
+                || !crate::host::long_ago(entry.placement_changed, 10_000, 30) { continue; }
+            let on_card = copy.uploaded.is_some() || copy.carded();
+            let used = copy.used.load(Ordering::Relaxed);
+            let heat = copy.placement_heat.load(Ordering::Relaxed);
+            let size = copy.len.next_multiple_of(1 << 16);
+            let eligible = if trim {
+                on_card && crate::host::long_ago(used, 2_000, 8)
+            } else {
+                !on_card && copy.len >= CARD_LEAST && size <= budget
+                    && size < 1 << 30 && heat & 255 >= 8
+                    && !crate::host::long_ago(used, 1_000, 4)
+            };
+            if eligible { candidates.push((key, copy.id, size, used, heat & 255)); }
+        }
+        *cursor = if scanned == 2048 { last } else { None };
+    }
+    if candidates.is_empty() { return; }
+    if trim { candidates.sort_unstable_by_key(|c| (c.3, std::cmp::Reverse(c.2))); }
+    else { candidates.sort_unstable_by_key(|c| (std::cmp::Reverse(c.4), c.2)); }
+    let mut retired = Vec::new();
+    let mut bytes = 0u64;
+    {
+        let Ok(mut map) = BUFFERS.try_write() else { return };
+        for (key, id, size, _, _) in candidates {
+            if retired.len() >= 16 || bytes >= budget { break; }
+            if bytes.saturating_add(size) > budget && (!trim || !retired.is_empty()) { continue; }
+            let Some(entry) = map.get_mut(&key) else { continue };
+            let Some(copy) = &entry.shadow else { continue };
+            if copy.id != id || Arc::strong_count(copy) != 1 || !copy.adaptive_quiet()
+                || entry.object.as_ref().is_some_and(|o| !o.rebuildable()) { continue; }
+            if trim && !crate::host::long_ago(copy.used.load(Ordering::Relaxed), 2_000, 8) { continue; }
+            // try_unwrap atomically excludes racing upgrades from weak
+            // descriptor memo entries and the card's weak copy registry.
+            let old = entry.shadow.take().unwrap();
+            let old = match Arc::try_unwrap(old) {
+                Ok(old) => old,
+                Err(old) => { entry.shadow = Some(old); continue; }
+            };
+            if !old.adaptive_quiet() {
+                // A weak reader completed between the checks; keep the
+                // physical backing and restore the weak card registry.
+                let old = Arc::new(old);
+                if old.carded() {
+                    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&old));
+                }
+                entry.shadow = Some(old);
+                continue;
+            }
+            if old.uploaded.is_some() && let Some(object) = &entry.object {
+                object.leave(crate::bufobj::Leave::RamPlacement);
+                object.advance_generation();
+            }
+            entry.prefer_ram = trim;
+            entry.placement_changed = crate::host::moment();
+            OPENED.fetch_add(1, Ordering::Release);
+            crate::descriptor::stage::changed(key.0, entry.end);
+            bytes = bytes.saturating_add(size);
+            retired.push(old);
+        }
+    }
+    if !retired.is_empty() {
+        tracing::debug!(trim, count = retired.len(), bytes, "adaptive buffers: backing retired, recreated lazily on use");
+    }
+    for old in retired {
+        crate::host::retire_release(old.len as usize, old);
+    }
+}
+
 /// Of windows outside buffers, each given as its copy (the `Arc`'s
 /// address), its bytes, the holders of the `Arc` and the references on its
 /// host buffer, each copy once: how many there are and their bytes; those
@@ -1882,9 +2006,39 @@ impl Shadow {
     /// as [`loose`] notes each ask, so that [`let_go_idle`] lets it go only
     /// after the idle time from its last use.
     pub(crate) fn used_again(&self) {
-        if self.window {
+        if self.window || (crate::cardmem::adaptive_buffers() && self.adaptive_kind()) {
             crate::host::note_used(&self.used);
+            if !self.window && !self.owned && !self.carded() {
+                let frame = crate::frame::current().saturating_add(1).min(u64::MAX >> 8);
+                let mut old = self.placement_heat.load(Ordering::Relaxed);
+                loop {
+                    let Some(next) = heat_next(old, frame) else { break };
+                    match self.placement_heat.compare_exchange_weak(old, next, Ordering::Relaxed, Ordering::Relaxed) {
+                        Ok(_) => break,
+                        Err(now) => old = now,
+                    }
+                }
+            }
         }
+    }
+
+    fn adaptive_kind(&self) -> bool {
+        !self.window && !self.taken && !self.fed && !self.pieces && !self.mapped
+            && self.promoted.get().is_none()
+            && !self.address_pinned.load(Ordering::Acquire)
+            && !self.ever_gpu_write.load(Ordering::Acquire)
+            && (self.uploaded.is_some() || (!self.owned && self.len >= CARD_LEAST))
+    }
+
+    fn adaptive_quiet(&self) -> bool {
+        self.adaptive_kind()
+            && !self.discarded.load(Ordering::Acquire)
+            && self.uploaded.as_ref().is_none_or(|o| o.in_class() && o.rebuildable())
+            && crate::host::references(&self.buffer) == 1
+            && self.pending.try_lock().is_ok_and(|p| p.is_empty())
+            && self.flights.try_lock().is_ok_and(|p| p.0.is_empty())
+            && self.card().is_none_or(|c| c.dirty.try_lock().is_ok_and(|d| d.is_empty())
+                && c.before.try_lock().is_ok_and(|b| b.is_none()))
     }
 
     /// A use by `list` of `len` bytes at `address` of a copy it asked for
@@ -1927,6 +2081,7 @@ impl Shadow {
     /// and keeps the copy alive until the list is reset. `ask`: who asks,
     /// and what the title declared (diagnostics, `crate::askwhy`).
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        self.used_again();
         let _zone = larp_tracy::zone_fine!("mirror: refresh asked");
         self.promote_if_left();
         // The layer's card buffer: only held.
@@ -1969,6 +2124,7 @@ impl Shadow {
     /// an open lock is asked here, or follows an ask in the same list made
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
+        self.used_again();
         let len = asked.min(self.start + self.len - address);
         let first = list.hold_copy(self);
         self.promote_if_left();
@@ -2011,6 +2167,7 @@ impl Shadow {
     /// by the engine's size (`crate::rootsize`). Keeps the copy alive until
     /// the list is reset.
     pub(crate) fn refresh_exact(self: &Arc<Self>, list: &HostList, address: u64, len: u64, ask: crate::askwhy::Ask) {
+        self.used_again();
         let _zone = larp_tracy::zone_fine!("mirror: exact refresh asked");
         self.promote_if_left();
         if self.only_held() {
@@ -2049,6 +2206,8 @@ impl Shadow {
             flights: Mutex::default(),
             before: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
+            placement_heat: AtomicU64::new(0),
+            ever_gpu_write: std::sync::atomic::AtomicBool::new(false),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             id: {
@@ -2173,7 +2332,8 @@ impl Shadow {
     /// directory. A later full discard must keep this physical allocation.
     /// The upload lock serializes the first pin with the discard decision.
     pub(crate) fn pin_by_address(&self) -> bool {
-        if !self.taken && self.uploaded.is_none() { return true; }
+        // A numbered mirror is also reachable independently of its views.
+        if !self.taken && self.uploaded.is_none() && !self.adaptive_kind() { return true; }
         if self.address_pinned.load(Ordering::Acquire) { return true; }
         let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         if self.discarded.load(Ordering::Acquire) { return false; }
@@ -2421,6 +2581,7 @@ impl Shadow {
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     #[track_caller]
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.ever_gpu_write.store(true, Ordering::Release);
         let _zone = larp_tracy::zone_fine!("mirror: shader writes declared");
         // The fed heap: what shaders write stays in its card buffer, and
         // nothing comes back (the title's CPU reads none of it). The list
@@ -2482,6 +2643,7 @@ impl Shadow {
     /// such ranges) to 26-120 ms, 62% of the submitting thread (a run's
     /// profile: `copy_jobs` in `take_snapshots`, the loads of the copy).
     pub(crate) fn closing(&self, address: usize, len: usize) {
+        self.ever_gpu_write.store(true, Ordering::Release);
         if self.only_held() {
             return;
         }
@@ -2504,6 +2666,7 @@ impl Shadow {
     /// memory (fresh snapshots cost ~2.3 million page faults per world
     /// frame).
     pub(crate) fn writing(&self, address: usize, len: usize) {
+        self.ever_gpu_write.store(true, Ordering::Release);
         if self.only_held() {
             return;
         }
@@ -3604,6 +3767,8 @@ impl Shadow {
 struct Entry {
     end: u64,
     backing: u64,
+    prefer_ram: bool,
+    placement_changed: u64,
     #[cfg(feature = "diagnostics")]
     ever_backed: bool,
     shadow: Option<Arc<Shadow>>,
@@ -3872,7 +4037,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, backing: 0, #[cfg(feature = "diagnostics")] ever_backed: false, shadow: None, taken, upload, object }) {
+        if let Some(old) = map.insert((start, resource), Entry { end, backing: 0, prefer_ram: false, placement_changed: crate::host::moment(), #[cfg(feature = "diagnostics")] ever_backed: false, shadow: None, taken, upload, object }) {
             note_entry_removed(start, &old);
             told = told.max(old.end);
         }
@@ -4787,6 +4952,7 @@ fn windows_in_heaps() -> (u64, u64) {
 
 /// Small copies asked for this frame, by placement ([`SMALL`]).
 fn note_small(shadow: &Shadow) {
+    shadow.used_again();
     if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST {
         // Read first: most asks find it noted (a store each time made
         // every binding thread write the copy's line).
@@ -4826,6 +4992,7 @@ struct Seen {
     in_class: bool,
     generation: u64,
     backing: u64,
+    prefer_ram: bool,
 }
 
 impl Seen {
@@ -4837,12 +5004,14 @@ impl Seen {
             in_class: entry.object.as_ref().is_some_and(|o| o.in_class()),
             generation: entry.object.as_ref().map_or(0, |o| o.generation()),
             backing: entry.backing,
+            prefer_ram: entry.prefer_ram,
         }
     }
 
     fn holds(&self, entry: &Entry) -> bool {
         entry.end == self.end
             && entry.backing == self.backing
+            && entry.prefer_ram == self.prefer_ram
             && entry.taken == self.taken
             && match (&entry.object, &self.object) {
                 (None, None) => true,
@@ -4905,7 +5074,10 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 }
                 match &entry.object {
                     // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
+                    Some(object) if object.in_class() => {
+                        shadow.used_again();
+                        return Some(shadow.clone());
+                    }
                     // Preserve the address used by every already-recorded
                     // descriptor and command, and attach its CPU side.
                     Some(_) if shadow.uploaded.is_some() => {
@@ -4927,7 +5099,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 // lists and views holding it keep it) and another is made as
                 // for any title buffer.
                 Some(object) if object.in_class() => Plan::Uploaded(object.clone()),
-                Some(object) if object.ram_placement() => Plan::Ram,
+                Some(object) if object.ram_placement() && (!crate::cardmem::adaptive_buffers() || entry.prefer_ram) => Plan::Ram,
                 _ if crate::regions::owned(key.0 as usize, bytes as usize) => Plan::Owned,
                 // The title's graphics heap, whatever the size: fed in the
                 // card's memory, another title buffer inside it sharing its
@@ -4941,6 +5113,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     let (from, to) = heap.unwrap_or((key.0, key.0 + bytes));
                     Plan::Fed(from, to)
                 }
+                _ if entry.prefer_ram => Plan::Ram,
                 _ => Plan::Mirrored,
             };
             (key, Seen::of(entry), plan)
@@ -4960,10 +5133,12 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     None => {
                         // Only make this decision for an unchanged entry with no
                         // backing. A racing successful allocation stays valid.
-                        let map = buffers_mut();
-                        if let Some(entry) = map.get(&key)
+                        let mut map = buffers_mut();
+                        if let Some(entry) = map.get_mut(&key)
                             && seen.holds(entry) && entry.shadow.is_none()
                         {
+                            entry.prefer_ram = true;
+                            entry.placement_changed = crate::host::moment();
                             object.leave(crate::bufobj::Leave::RamPlacement);
                         }
                         drop(map);
@@ -5032,6 +5207,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             // Never publish an uninitialized uploaded allocation after a
             // staging allocation failure: retry with the ordinary RAM mirror.
             if first && no_memory && let Some(object) = &copy.uploaded {
+                entry.prefer_ram = true;
+                entry.placement_changed = crate::host::moment();
                 object.leave(crate::bufobj::Leave::RamPlacement);
                 drop(map);
                 lost(copy);
