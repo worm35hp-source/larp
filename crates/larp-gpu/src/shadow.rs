@@ -3490,6 +3490,8 @@ impl Shadow {
 struct Entry {
     end: u64,
     backing: u64,
+    #[cfg(feature = "diagnostics")]
+    ever_backed: bool,
     shadow: Option<Arc<Shadow>>,
     /// A buffer of the write-combined heap the GPU owns (`crate::wcheap`):
     /// its copy is made in the card's memory, never from title memory.
@@ -3501,6 +3503,23 @@ struct Entry {
     /// the class its copy is [`Shadow::uploaded_copy`], made at its first
     /// use; once it has left the class, a mirrored copy.
     object: Option<Arc<crate::bufobj::Object>>,
+}
+
+/// Entries with no GPU backing at removal are conservative CPU-only
+/// candidates, not proof of a CPU-only allocation: an alias or another
+/// larger registered buffer may have served a GPU access.
+#[cfg(feature = "diagnostics")]
+static NEVER_BACKED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn note_entry_removed(start: u64, entry: &Entry) {
+    #[cfg(feature = "diagnostics")]
+    if !entry.ever_backed {
+        let i = usize::from(entry.taken) * 2;
+        NEVER_BACKED[i].fetch_add(1, Ordering::Relaxed);
+        NEVER_BACKED[i + 1].fetch_add(entry.end.saturating_sub(start), Ordering::Relaxed);
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (start, entry);
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -3615,6 +3634,9 @@ pub(crate) fn kept_report(frames: f64) {
         opened.abs_diff(OPENED_SEEN.swap(opened, Ordering::Relaxed)) as f64 / frames,
         LOST.swap(0, Ordering::Relaxed) as f64 / frames
     );
+    let [ordinary, ordinary_bytes, taken, taken_bytes] = NEVER_BACKED.each_ref().map(|n| n.load(Ordering::Relaxed));
+    tracing::debug!(ordinary, ordinary_bytes, taken, taken_bytes,
+        "RAGE registrations removed without a GPU backing (cumulative; not proof of CPU-only use)");
 }
 
 /// `f` of the copy a kept answer of the calling thread gives for `[address,
@@ -3721,6 +3743,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             for key in over {
                 let gone = map.remove(&key);
                 if let Some(entry) = &gone {
+                    note_entry_removed(key.0, entry);
                     crate::descriptor::stage::changed(key.0, entry.end);
                 }
                 let gone = gone.and_then(|e| e.shadow);
@@ -3735,7 +3758,8 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
             Registered::Taken(data) => (true, data, None),
             Registered::Uploaded(object) => (false, false, Some(object)),
         };
-        if let Some(old) = map.insert((start, resource), Entry { end, backing: 0, shadow: None, taken, upload, object }) {
+        if let Some(old) = map.insert((start, resource), Entry { end, backing: 0, #[cfg(feature = "diagnostics")] ever_backed: false, shadow: None, taken, upload, object }) {
+            note_entry_removed(start, &old);
             told = told.max(old.end);
         }
         // The buffer answers for its range from now on (and the one it
@@ -3773,6 +3797,7 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
         keys.into_iter()
             .filter_map(|k| map.remove(&k))
             .filter_map(|e| {
+                note_entry_removed(start, &e);
                 crate::descriptor::stage::changed(start, e.end);
                 e.shadow
             })
@@ -3943,6 +3968,7 @@ pub(crate) fn let_go_taken(start: u64) -> bool {
         keys.into_iter()
             .filter_map(|k| map.remove(&k))
             .map(|e| {
+                note_entry_removed(start, &e);
                 crate::descriptor::stage::changed(start, e.end);
                 e.shadow
             })
@@ -4266,6 +4292,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
     // Another buffer or a window answers for its range from now on (told
     // under the lock).
     if let Some(entry) = map.remove(&(start, resource)) {
+        note_entry_removed(start, &entry);
         crate::descriptor::stage::changed(start, entry.end);
     }
 }
@@ -4899,6 +4926,8 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
+            #[cfg(feature = "diagnostics")]
+            { entry.ever_backed = true; }
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
