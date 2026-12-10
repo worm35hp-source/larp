@@ -10982,6 +10982,12 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
+        // A list may have named an uploaded object before it was promoted.
+        // Add its mirror refresh before planning queue dependencies or
+        // preparing any GPU-write steps in this submission.
+        if crate::bufobj::has_departures() {
+            for run in runs { run.prepare_promoted_uses(); }
+        }
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -11292,7 +11298,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
-            for (object, generation) in used.iter().filter(|(o, g)| o.in_class() && o.generation() == *g) {
+            for (object, generation) in used.iter().filter(|(o, g)| o.generation() == *g) {
                 if !sent_objects.insert((std::sync::Arc::as_ptr(object), *generation)) {
                     continue;
                 }
@@ -13355,6 +13361,18 @@ impl HostList {
             drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
         }
         first
+    }
+
+    fn prepare_promoted_uses(&self) {
+        let copies: Vec<_> = self.deferred().copies_held.values()
+            .filter(|s| s.needs_promotion_refresh()).cloned().collect();
+        if copies.is_empty() { return; }
+        for copy in &copies { copy.prepare_promoted(); }
+        let mut d = self.deferred();
+        d.copies.splice(0..0, copies.into_iter().map(|copy| {
+            let (start, len) = copy.span();
+            Step::Refresh(copy, start as usize, len as usize, Ask::sizeless(crate::askwhy::Who::RtWhole))
+        }));
     }
 
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
