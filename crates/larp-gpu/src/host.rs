@@ -4949,7 +4949,7 @@ struct Deferred {
     indirect_used: u64,
     /// Buffer objects (`crate::bufobj`) the list used while a write lock
     /// on them was open, each once: their bytes go up at its submission.
-    open_uses: Vec<std::sync::Arc<crate::bufobj::Object>>,
+    open_uses: Vec<(std::sync::Arc<crate::bufobj::Object>, u64)>,
     /// Fills of table constant views done at the list's close instead of
     /// as steps (`crate::fillclose`).
     at_close: crate::fillclose::AtClose,
@@ -11292,18 +11292,18 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+            for (object, generation) in used.iter().filter(|(o, g)| o.in_class() && o.generation() == *g) {
+                if !sent_objects.insert((std::sync::Arc::as_ptr(object), *generation)) {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                if matches!(crate::shadow::object_written_generation(object, *generation, None), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
                 }
             }
             #[cfg(feature = "diagnostics")]
             if !used.is_empty() {
-                crate::bufobj::submitting(used);
+                crate::bufobj::submitting(used.into_iter().filter(|(o, g)| o.generation() == *g).map(|(o, _)| o).collect());
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -13282,12 +13282,12 @@ impl HostList {
     /// The list uses the buffer object `object` (`crate::bufobj`) while a
     /// write lock on it is open: noted once per object, and counted.
     /// Whether this was the list's first such use of it.
-    pub(crate) fn note_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
+    pub(crate) fn note_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>, generation: u64) -> bool {
         let mut d = self.deferred();
-        if d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
+        if d.open_uses.iter().any(|(o, g)| std::sync::Arc::ptr_eq(o, object) && *g == generation) {
             return false;
         }
-        d.open_uses.push(object.clone());
+        d.open_uses.push((object.clone(), generation));
         drop(d);
         #[cfg(feature = "diagnostics")]
         crate::bufobj::used_open(object);
@@ -13299,12 +13299,12 @@ impl HostList {
     /// yet taken.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn noted_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
-        self.deferred().open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object))
+        self.deferred().open_uses.iter().any(|(o, g)| std::sync::Arc::ptr_eq(o, object) && *g == object.generation())
     }
 
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
-    pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
+    pub(crate) fn take_open_uses(&self) -> Vec<(std::sync::Arc<crate::bufobj::Object>, u64)> {
         std::mem::take(&mut self.deferred().open_uses)
     }
 
