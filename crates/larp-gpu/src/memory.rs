@@ -322,6 +322,9 @@ impl Memory {
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return Err("its copy cannot be written by shaders");
         }
+        if !shadow.pin_by_address() {
+            return Err("the copy was discarded while being numbered");
+        }
         // A buffer of pieces: the section around the page.
         let section = shadow.pieces_buffer().then(|| {
             let (first, len) = shadow.span();
@@ -766,6 +769,7 @@ pub(crate) fn ready(
     // copy) reads it as it stands; the copy is brought up to date again once
     // something names it.
     let key = |kind: usize, value: u64| 3 << 62 | kind << 59 | (value as usize & ((1 << 59) - 1));
+    let strict = writes && crate::wcheap::strict_indirect_writes();
     let looks = [(0, 2, true), (1, 3, writes)];
     let now = m.now;
     for (epoch, each, wanted) in looks {
@@ -784,7 +788,7 @@ pub(crate) fn ready(
                 continue;
             }
             let (start, len) = c.span();
-            if c.used.get() + IDLE_FRAMES <= now {
+            if c.used.get() + IDLE_FRAMES <= now && !(strict && each == 3) {
                 if each == 2 {
                     count(W_IDLE, len);
                 }
@@ -793,6 +797,12 @@ pub(crate) fn ready(
             if each == 2 {
                 count(W_REFRESHED, len);
                 c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
+            } else if strict {
+                // The translator confirmed this program may store through
+                // raw addresses. Every numbered allocation is reachable,
+                // including idle ones: preserve writes rather than guess.
+                c.shadow.refresh(list, start, len, Ask::sizeless(Who::RtWhole));
+                c.shadow.gpu_writes(list, start, len);
             } else if c.shadow.uploaded() {
                 // A buffer object the title made for the CPU to write and the
                 // GPU to read: that a program storing by address could reach
