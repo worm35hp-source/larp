@@ -4668,6 +4668,8 @@ enum Plan {
     Fed(u64, u64),
     /// Any other title memory: a copy of its own ([`mirrored`]).
     Mirrored,
+    /// A CPU-authored buffer with insufficient VRAM: ordinary RAM mirror.
+    Ram,
 }
 
 /// What [`lookup`] read of a table entry when it decided its [`Plan`]:
@@ -4776,6 +4778,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                 // lists and views holding it keep it) and another is made as
                 // for any title buffer.
                 Some(object) if object.in_class() => Plan::Uploaded(object.clone()),
+                Some(object) if object.ram_placement() => Plan::Ram,
                 _ if crate::regions::owned(key.0 as usize, bytes as usize) => Plan::Owned,
                 // The title's graphics heap, whatever the size: fed in the
                 // card's memory, another title buffer inside it sharing its
@@ -4796,13 +4799,36 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         let bytes = seen.end - key.0;
         // Made with no lock held.
         let copy = match plan {
-            Plan::Uploaded(object) => Arc::new(Shadow::uploaded_copy(object, seen.generation)?),
+            Plan::Uploaded(object) => {
+                let size = bytes.next_multiple_of(1 << 16);
+                let made = if crate::cardmem::may_place(size) {
+                    Shadow::uploaded_copy(object.clone(), seen.generation)
+                } else {
+                    None
+                };
+                match made {
+                    Some(copy) => Arc::new(copy),
+                    None => {
+                        // Only make this decision for an unchanged entry with no
+                        // backing. A racing successful allocation stays valid.
+                        let map = buffers_mut();
+                        if let Some(entry) = map.get(&key)
+                            && seen.holds(entry) && entry.shadow.is_none()
+                        {
+                            object.leave(crate::bufobj::Leave::RamPlacement);
+                        }
+                        drop(map);
+                        continue 'ask;
+                    }
+                }
+            },
             Plan::Owned => Arc::new(Shadow::owned_copy(key.0, bytes, false, seen.backing)?),
             Plan::Fed(from, to) => match fed_for(key.0, bytes, from, to) {
                 Some(fed) => fed,
                 None => Arc::new(mirrored(key.0, bytes)?),
             },
             Plan::Mirrored => Arc::new(mirrored(key.0, bytes)?),
+            Plan::Ram => Arc::new(mirrored_with_card(key.0, bytes, false)?),
         };
         // Whether no upload memory could be made for its first upload: it
         // is stored without one.
@@ -4852,7 +4878,15 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             } else {
                 None
             };
-            if let Some(object) = &copy.uploaded {
+            // Never publish an uninitialized uploaded allocation after a
+            // staging allocation failure: retry with the ordinary RAM mirror.
+            if first && no_memory && let Some(object) = &copy.uploaded {
+                object.leave(crate::bufobj::Leave::RamPlacement);
+                drop(map);
+                lost(copy);
+                continue 'ask;
+            }
+            if let Some(object) = &entry.object {
                 object.first_use();
             }
             if let Some(rb) = &copy.readback {
@@ -4939,10 +4973,14 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// for a big one with `cards`, a buffer in the card's memory that shaders
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
+    mirrored_with_card(start, len, true)
+}
+
+fn mirrored_with_card(start: u64, len: u64, allow_card: bool) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
-    let (buffer, card) = match card_for(size) {
+    let (buffer, card) = match allow_card.then(|| card_for(size)).flatten() {
         Some(on_card) => {
             crate::host::name(&on_card, || format!("title buffer {start:#x}+{len:#x} on the card"));
             tracing::debug!(start = format_args!("{start:#x}"), len, "host copy: a buffer's is in the card's memory");
