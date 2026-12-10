@@ -1696,7 +1696,9 @@ pub(crate) fn let_go_idle() {
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
         // Hand off release-only Shadow drop to bounded larp-reaper once
         // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
+        let bytes = if shadow.carded() { shadow.len.next_multiple_of(1 << 16) } else { 0 };
+        let credit = crate::cardmem::track_release(bytes);
+        crate::host::retire_release(shadow.len as usize, (shadow, credit));
     }
 }
 
@@ -1740,17 +1742,18 @@ fn note_adaptive(i: usize, bytes: u64) {
 /// Each sweep has bounded scan, release count and bytes. A cold backing
 /// is retired only if the table owns the last strong Arc and last GPU
 /// resource reference, never by waiting on an active submission.
-pub(crate) fn adapt_registered_buffers() {
+pub(crate) fn adapt_registered_buffers(pressure: crate::cardmem::BufferPressure) {
     use crate::cardmem::BufferPressure;
     use std::ops::Bound::{Excluded, Unbounded};
     if !crate::cardmem::adaptive_buffers() { return; }
-    let Some(f) = crate::cardmem::figures() else { return };
-    let (trim, budget) = match crate::cardmem::buffer_pressure(f) {
+    let (trim, budget) = match pressure {
         BufferPressure::Trim(n) => (true, n.min(256 << 20)),
         BufferPressure::Grow(n) => (false, n.min(128 << 20)),
         BufferPressure::Hold => return,
     };
-    if !trim && !crate::host::host_ram_ok() { return; }
+    // A rebuild in RAM also needs physical memory; do not make a VRAM
+    // shortage into a system-RAM shortage.
+    if !crate::host::host_ram_ok() { return; }
     static CURSOR: Mutex<Option<(u64, usize)>> = Mutex::new(None);
     let mut candidates = Vec::new();
     {
@@ -1840,7 +1843,9 @@ pub(crate) fn adapt_registered_buffers() {
         tracing::debug!(trim, count = retired.len(), bytes, "adaptive buffers: backing retired, recreated lazily on use");
     }
     for old in retired {
-        crate::host::retire_release(old.len as usize, old);
+        let bytes = if trim { old.len.next_multiple_of(1 << 16) } else { 0 };
+        let credit = crate::cardmem::track_release(bytes);
+        crate::host::retire_release(old.len as usize, (old, credit));
     }
 }
 

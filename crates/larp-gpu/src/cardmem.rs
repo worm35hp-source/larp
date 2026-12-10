@@ -154,15 +154,15 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// (and after [`HELD`] where none begins). `None`: the system reports none,
 /// or no host is made yet (the frame line's telemetry asks too, and must
 /// not make one).
-fn look() -> (Option<Figures>, u64) {
+fn look_with<T>(read: impl FnOnce(Option<Figures>, u64) -> T) -> T {
     // Before the look is kept: a later caller with a host gets its own.
     let Some(host) = crate::host::host_if_initialized() else {
-        return (None, 0);
+        return read(None, 0);
     };
     let frame = crate::frame::current();
     let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return (l.figures, l.heaps);
+        return read(l.figures, l.heaps);
     }
     let asked = ASKED.load(Relaxed);
     l.figures = host.video_memory().map(|[system, used, ..]| Figures {
@@ -177,7 +177,11 @@ fn look() -> (Option<Figures>, u64) {
     if l.figures.is_some_and(|f| f.used > f.target()) {
         add(LOOKS_OVER, 1);
     }
-    (l.figures, l.heaps)
+    read(l.figures, l.heaps)
+}
+
+fn look() -> (Option<Figures>, u64) {
+    look_with(|f, heaps| (f, heaps))
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -214,9 +218,158 @@ pub(crate) enum BufferPressure { Trim(u64), Hold, Grow(u64) }
 
 /// Hysteresis: reserve room for texture streaming, and require a wider
 /// margin before moving a hot RAM buffer back onto the card.
-pub(crate) fn buffer_pressure(f: Figures) -> BufferPressure {
-    let used = f.used.saturating_add(PLACED_SINCE.load(Relaxed));
-    buffer_pressure_at(used, f.target(), f.reserve())
+fn buffer_pressure(f: Figures, used: u64) -> BufferPressure {
+    match buffer_pressure_at(used, f.target(), f.reserve()) {
+        BufferPressure::Grow(n) => {
+            // A promotion must fit the same limit as the eventual allocation.
+            let room = placement_ceiling(f).saturating_sub(used);
+            if room == 0 { BufferPressure::Hold } else { BufferPressure::Grow(n.min(room)) }
+        }
+        pressure => pressure,
+    }
+}
+
+fn placement_ceiling(f: Figures) -> u64 {
+    // Preserve the original streaming headroom; adaptive placement must
+    // never use a looser ceiling than the normal allocation path.
+    (f.budget / 10 * 8).min(f.target().saturating_sub(f.reserve()))
+}
+
+// Called while LOOK is held: the sample and placement reservations belong
+// to one epoch. Texture heap growth since that sample is not free capacity.
+fn effective_used(f: Figures, heaps_at_look: u64) -> u64 {
+    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(heaps_at_look));
+    f.used.saturating_add(grown).saturating_add(PLACED_SINCE.load(Relaxed))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u64)]
+enum Phase { Normal, CacheTrim, WaitRelease, BufferEvict, Recovery }
+
+impl Phase {
+    fn blocks_placement(self) -> bool {
+        matches!(self, Self::CacheTrim | Self::WaitRelease | Self::BufferEvict)
+    }
+}
+
+#[derive(Debug)]
+struct Coordinator {
+    phase: Phase,
+    high_ticks: u8,
+    low_ticks: u8,
+    waited_pending: bool,
+}
+
+impl Coordinator {
+    const fn new() -> Self {
+        Self { phase: Phase::Normal, high_ticks: 0, low_ticks: 0, waited_pending: false }
+    }
+
+    fn step(&mut self, pressure: BufferPressure, pending: bool, emergency: bool) -> BufferPressure {
+        match pressure {
+            BufferPressure::Trim(n) => {
+                self.low_ticks = 0;
+                self.high_ticks = self.high_ticks.saturating_add(1);
+                // The first sweep is for native cache cleanup. On the next
+                // sweep, take a new budget sample. Give deferred drops one
+                // more sweep to settle, but never wait indefinitely.
+                if self.high_ticks == 1 && !emergency {
+                    self.phase = Phase::CacheTrim;
+                    BufferPressure::Hold
+                } else if pending && !self.waited_pending && !emergency {
+                    self.waited_pending = true;
+                    self.phase = Phase::WaitRelease;
+                    BufferPressure::Hold
+                } else {
+                    // A newly retired batch gets a chance to settle too.
+                    // Persistent pressure still makes progress every other
+                    // sweep; emergency pressure bypasses the grace.
+                    self.waited_pending = false;
+                    self.phase = Phase::BufferEvict;
+                    BufferPressure::Trim(n)
+                }
+            }
+            BufferPressure::Hold => {
+                self.high_ticks = 0;
+                self.low_ticks = 0;
+                self.waited_pending = false;
+                self.phase = if pending { Phase::WaitRelease } else { Phase::Normal };
+                BufferPressure::Hold
+            }
+            BufferPressure::Grow(n) => {
+                self.high_ticks = 0;
+                self.waited_pending = false;
+                if pending {
+                    self.low_ticks = 0;
+                    self.phase = Phase::WaitRelease;
+                    return BufferPressure::Hold;
+                }
+                self.low_ticks = self.low_ticks.saturating_add(1);
+                self.phase = Phase::Recovery;
+                // Require two consecutive low-pressure sweeps before
+                // scheduling a rebuild on the card.
+                if self.low_ticks >= 2 { BufferPressure::Grow(n) } else { BufferPressure::Hold }
+            }
+        }
+    }
+}
+
+static COORDINATOR: Mutex<Coordinator> = Mutex::new(Coordinator::new());
+static PHASE: AtomicU64 = AtomicU64::new(Phase::Normal as u64);
+static RELEASE_PENDING: AtomicU64 = AtomicU64::new(0);
+static RELEASE_COMPLETED: AtomicU64 = AtomicU64::new(0);
+
+/// A token is held *after* the resource in the retirement tuple, so it
+/// completes only after Drop, including the deferred reaper path. These
+/// are estimates of backing bytes, not credit to spend on new allocations.
+pub(crate) struct ReleaseCredit(u64);
+impl Drop for ReleaseCredit {
+    fn drop(&mut self) {
+        RELEASE_COMPLETED.fetch_add(self.0, Relaxed);
+        RELEASE_PENDING.fetch_sub(self.0, std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn track_release(bytes: u64) -> ReleaseCredit {
+    RELEASE_PENDING.fetch_add(bytes, Relaxed);
+    ReleaseCredit(bytes)
+}
+
+fn phase() -> Phase {
+    match PHASE.load(std::sync::atomic::Ordering::Acquire) {
+        1 => Phase::CacheTrim,
+        2 => Phase::WaitRelease,
+        3 => Phase::BufferEvict,
+        4 => Phase::Recovery,
+        _ => Phase::Normal,
+    }
+}
+
+/// Called once per native sweep, after the ordinary caches were offered a
+/// chance to trim. Mip drops may free space inside a heap rather than VRAM;
+/// never subtract pending or dropped bytes from the DXGI usage sample.
+pub(crate) fn coordinated_pressure(mip_pending: Option<u64>) -> BufferPressure {
+    let mut ctl = COORDINATOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !adaptive_buffers() {
+        *ctl = Coordinator::new();
+        PHASE.store(Phase::Normal as u64, std::sync::atomic::Ordering::Release);
+        return BufferPressure::Hold;
+    }
+    look_with(|f, heaps| {
+        let Some(f) = f else {
+            *ctl = Coordinator::new();
+            PHASE.store(Phase::Normal as u64, std::sync::atomic::Ordering::Release);
+            return BufferPressure::Hold;
+        };
+        let used = effective_used(f, heaps);
+        let pending = mip_pending.is_none_or(|n| n != 0)
+            || RELEASE_PENDING.load(std::sync::atomic::Ordering::Acquire) != 0;
+        // Only bypass the normal grace interval if the actual budget is
+        // exhausted, not merely when the softer texture reserve is touched.
+        let decision = ctl.step(buffer_pressure(f, used), pending, used >= f.budget);
+        PHASE.store(ctl.phase as u64, std::sync::atomic::Ordering::Release);
+        decision
+    })
 }
 
 fn buffer_pressure_at(used: u64, target: u64, reserve: u64) -> BufferPressure {
@@ -234,6 +387,56 @@ fn buffer_pressure_at(used: u64, target: u64, reserve: u64) -> BufferPressure {
 #[cfg(test)]
 mod adaptive_tests {
     use super::*;
+    #[test]
+    fn cache_gets_first_chance_and_pending_release_has_a_bound() {
+        let mut ctl = Coordinator::new();
+        let trim = BufferPressure::Trim(256 << 20);
+        assert_eq!(ctl.step(trim, false, false), BufferPressure::Hold);
+        assert_eq!(ctl.phase, Phase::CacheTrim);
+        assert_eq!(ctl.step(trim, true, false), BufferPressure::Hold);
+        assert_eq!(ctl.phase, Phase::WaitRelease);
+        assert_eq!(ctl.step(trim, true, false), trim);
+        assert_eq!(ctl.phase, Phase::BufferEvict);
+        assert_eq!(ctl.step(trim, true, false), BufferPressure::Hold);
+        assert_eq!(ctl.step(trim, true, false), trim);
+    }
+
+    #[test]
+    fn native_cleanup_can_avoid_adaptive_eviction() {
+        let mut ctl = Coordinator::new();
+        assert_eq!(ctl.step(BufferPressure::Trim(1), false, false), BufferPressure::Hold);
+        assert_eq!(ctl.step(BufferPressure::Hold, false, false), BufferPressure::Hold);
+        assert_eq!(ctl.phase, Phase::Normal);
+    }
+
+    #[test]
+    fn recovery_needs_two_samples_and_no_pending_release() {
+        let mut ctl = Coordinator::new();
+        let grow = BufferPressure::Grow(128 << 20);
+        assert_eq!(ctl.step(grow, false, false), BufferPressure::Hold);
+        assert_eq!(ctl.step(grow, true, false), BufferPressure::Hold);
+        assert!(ctl.phase.blocks_placement());
+        assert_eq!(ctl.step(grow, false, false), BufferPressure::Hold);
+        assert_eq!(ctl.step(grow, false, false), grow);
+        assert!(!ctl.phase.blocks_placement());
+    }
+
+    #[test]
+    fn emergency_does_not_wait_for_pending_release() {
+        let mut ctl = Coordinator::new();
+        let trim = BufferPressure::Trim(256 << 20);
+        assert_eq!(ctl.step(trim, true, true), trim);
+        assert!(ctl.phase.blocks_placement());
+    }
+
+    #[test]
+    fn promotion_cannot_exceed_normal_placement_ceiling() {
+        let f = Figures { budget: 16 << 30, system: 16 << 30, used: 0 };
+        let limit = placement_ceiling(f);
+        assert_eq!(buffer_pressure(f, limit), BufferPressure::Hold);
+        assert_eq!(buffer_pressure(f, limit - 1), BufferPressure::Grow(1));
+    }
+
     #[test]
     fn hysteresis_keeps_middle_band_stable() {
         let mib = 1u64 << 20;
@@ -291,9 +494,12 @@ pub fn texture_drop_status() -> String {
 /// what those heaps grew by since the frame's look, stays at or under the
 /// target. With no figures, they may.
 pub(crate) fn may_grow(bytes: u64) -> bool {
-    let (Some(f), at_look) = look() else { return true };
-    let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
-    f.used + grown + bytes <= f.target()
+    look_with(|f, at_look| {
+        let Some(f) = f else { return true };
+        let grown = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps.saturating_sub(at_look));
+        let placed = if adaptive_buffers() { PLACED_SINCE.load(Relaxed) } else { 0 };
+        f.used.saturating_add(grown).saturating_add(placed).saturating_add(bytes) <= f.target()
+    })
 }
 
 /// Whether a copy of title memory of `bytes` may be made in the card's
@@ -303,13 +509,21 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
-    let Some(f) = figures() else { return true };
-    let remaining = (f.budget / 10 * 8).saturating_sub(f.used);
-    // Recording threads allocate independently. Reserve budget atomically
-    // so two candidates cannot both spend the same remaining capacity.
-    PLACED_SINCE.fetch_update(Relaxed, Relaxed, |placed| {
-        placed.checked_add(bytes).filter(|&next| next <= remaining)
-    }).is_ok()
+    look_with(|f, heaps| {
+        let adaptive = adaptive_buffers();
+        if adaptive && phase().blocks_placement() { return false; }
+        let Some(f) = f else { return true };
+        let remaining = if adaptive {
+            placement_ceiling(f).saturating_sub(effective_used(f, heaps))
+        } else {
+            (f.budget / 10 * 8).saturating_sub(f.used.saturating_add(PLACED_SINCE.load(Relaxed)))
+        };
+        // LOOK serializes this reservation with refreshes, so an allocation
+        // cannot reserve against a sample from the previous epoch.
+        if bytes > remaining { return false; }
+        PLACED_SINCE.fetch_add(bytes, Relaxed);
+        true
+    })
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -397,8 +611,9 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     });
     let adaptive = if adaptive_buffers() {
         let [down, down_bytes, up, up_bytes, ram, ram_bytes, card, card_bytes, blocked] = crate::shadow::adaptive_stats();
-        format!("; adaptive buffers (cumulative): selected RAM {down}/{} MiB, selected VRAM {up}/{} MiB, rebuilt RAM {ram}/{} MiB, rebuilt VRAM {card}/{} MiB, blocked {blocked}",
-            mb(down_bytes), mb(up_bytes), mb(ram_bytes), mb(card_bytes))
+        format!("; adaptive buffers (cumulative): selected RAM {down}/{} MiB, selected VRAM {up}/{} MiB, rebuilt RAM {ram}/{} MiB, rebuilt VRAM {card}/{} MiB, blocked {blocked}; coordinator {:?}, shadow backing pending {} MiB, dropped {} MiB (cumulative)",
+            mb(down_bytes), mb(up_bytes), mb(ram_bytes), mb(card_bytes), phase(),
+            mb(RELEASE_PENDING.load(Relaxed)), mb(RELEASE_COMPLETED.load(Relaxed)))
     } else { String::new() };
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \

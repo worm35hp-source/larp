@@ -1282,10 +1282,14 @@ fn sweep() {
     }
     crate::pipeline::save_lists_soon();
     crate::shadow::let_go_idle();
-    crate::shadow::adapt_registered_buffers();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    let mip_pending = if crate::cardmem::adaptive_buffers() {
+        crate::mips::trim_for_adaptive()
+    } else { Some(0) };
+    let pressure = crate::cardmem::coordinated_pressure(mip_pending);
+    crate::shadow::adapt_registered_buffers(pressure);
 }
 
 /// The number of the last submission finished (waited for, or landed).

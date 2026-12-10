@@ -1814,6 +1814,19 @@ pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
 }
 
+/// Give the existing mip cache its normal trim opportunity before the
+/// adaptive sweep. Avoid blocking on a recording thread. Pending mip
+/// bytes are only a reason to defer, not proof of physical VRAM release.
+pub(crate) fn trim_for_adaptive() -> Option<u64> {
+    let mut g = MIPS.try_lock().ok()?;
+    let Some(m) = g.as_mut() else { return Some(0) };
+    m.store.trim();
+    let finished = crate::host::finished();
+    let frame = crate::frame::current();
+    m.store.going.retain(|&(started, at, _)| finished < started || frame < at.saturating_add(GOING_FRAMES));
+    Some(m.store.going.iter().map(|g| g.2).sum())
+}
+
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
 /// answered from the store is still read and detiled as before, and the
 /// hash of each piece it detiles is compared with the hash of what filled
