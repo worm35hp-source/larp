@@ -712,6 +712,9 @@ pub fn locked(lock: Lock) {
     // by what that is (`crate::copyback::readbacks`).
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
         crate::copyback::readbacks::locked(&rb, matches!(lock.mode, 1 | 3));
+        if matches!(lock.mode, 4 | 5) {
+            crate::copyback::readbacks::opening_write(&rb, lock.ptr, lock.size);
+        }
         return;
     }
     // A buffer object of `crate::bufobj`: a read lock takes it out of the
@@ -811,7 +814,11 @@ pub fn unlocking(lock: Lock) {
     }
     // A readback object: a CPU write found at the close goes up whole.
     if let Some(rb) = lock.resource.and_then(|r| crate::copyback::readbacks::at(r.memory)) {
-        crate::copyback::readbacks::closing(&rb);
+        if matches!(lock.mode, 4 | 5) {
+            crate::copyback::readbacks::closing_write(&rb, lock.ptr, lock.size);
+        } else {
+            crate::copyback::readbacks::closing(&rb);
+        }
         return;
     }
     // A buffer object of `crate::bufobj`: the whole object goes up from
