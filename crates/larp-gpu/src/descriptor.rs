@@ -510,8 +510,9 @@ struct Views {
     /// Each entry's view and generation.
     list: Vec<(View, u32)>,
     index: std::collections::BTreeMap<View, u32>,
-    /// Entries naming each resource.
-    by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
+    /// Live entries naming each resource, deduplicated for UAVs whose
+    /// resource and counter are the same object.
+    by_resource: std::collections::BTreeMap<usize, std::collections::BTreeSet<u32>>,
     free: Vec<u32>,
     /// Table entries of views with no resource, oldest first
     /// ([`Views::entry`]). A placed view that no longer fits in a record
@@ -934,6 +935,28 @@ impl Views {
         self.free.push(i);
     }
 
+    /// Retire an entry from every resource index before recycling its slot.
+    /// The caller has already removed the released resource's index.
+    fn retire_resource_view(&mut self, resource: usize, i: u32) -> Option<u32> {
+        let (view, generation) = self.list.get(i as usize)?.clone();
+        let resources = view.resources();
+        if self.index.get(&view) != Some(&i) || !resources.contains(&resource) {
+            return None;
+        }
+        for other in resources.into_iter().filter(|&r| r != 0 && r != resource) {
+            if let Some(entries) = self.by_resource.get_mut(&other) {
+                entries.remove(&i);
+                if entries.is_empty() {
+                    self.by_resource.remove(&other);
+                }
+            }
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.free.push(i);
+        Some(generation)
+    }
+
     fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
@@ -949,7 +972,7 @@ impl Views {
                     }
                 };
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
-                    self.by_resource.entry(r).or_default().push(i);
+                    self.by_resource.entry(r).or_default().insert(i);
                 }
                 self.index.insert(view, i);
                 i
@@ -1457,18 +1480,9 @@ pub(crate) fn forget(resource: usize) {
     // after a count names no view this release ended at or before it.
     let mut ended = ENDED.lock().unwrap_or_else(|e| e.into_inner());
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
-        // Entries freed through a view's other resource may hold another
-        // view by now.
-        if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
+        let Some(generation) = views.retire_resource_view(resource, i) else {
             continue;
-        }
-        views.index.remove(&view);
-        // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
-        // The view's other resource (a counter) keeps a stale entry, which
-        // `forget` of that resource skips.
-        views.free.push(i);
+        };
         if ended.len() == ENDED_LOG {
             ended.pop_front();
         }
@@ -1946,6 +1960,51 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
+
+    fn empty_views() -> super::Views {
+        super::Views {
+            list: Vec::new(),
+            index: Default::default(),
+            by_resource: Default::default(),
+            free: Vec::new(),
+            ownerless: Default::default(),
+            shapes: 0,
+        }
+    }
+
+    #[test]
+    fn retiring_a_uav_removes_its_counter_index_before_slot_reuse() {
+        let mut views = empty_views();
+        let counter = 2;
+        for resource in 3..103 {
+            let [slot, generation] = views.entry_made(super::View::Unordered(resource, counter, None));
+            let entries = views.by_resource.remove(&resource).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(views.retire_resource_view(resource, slot), Some(generation));
+            assert!(!views.by_resource.contains_key(&counter));
+            assert_eq!(views.free.len(), 1);
+        }
+        assert_eq!(views.list.len(), 1);
+        let [slot, generation] = views.entry_made(super::View::Shader(counter, None));
+        assert_eq!(views.by_resource.remove(&counter).unwrap().len(), 1);
+        assert_eq!(views.retire_resource_view(counter, slot), Some(generation));
+        assert_eq!(views.free.len(), 1);
+    }
+
+    #[test]
+    fn retiring_a_counter_preserves_other_live_entries_and_deduplicates_resources() {
+        let mut views = empty_views();
+        let [first, generation] = views.entry_made(super::View::Unordered(1, 2, None));
+        let [second, _] = views.entry_made(super::View::Shader(1, None));
+        let [same, same_generation] = views.entry_made(super::View::Unordered(2, 2, None));
+        let entries = views.by_resource.remove(&2).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(views.retire_resource_view(2, first), Some(generation));
+        assert_eq!(views.retire_resource_view(2, same), Some(same_generation));
+        assert_eq!(views.by_resource.get(&1).unwrap().iter().copied().collect::<Vec<_>>(), vec![second]);
+        assert_eq!(views.free.len(), 2);
+    }
+
 
     #[test]
     fn fill_line_is_due_once_per_interval() {
