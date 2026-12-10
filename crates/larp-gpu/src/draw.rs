@@ -3796,6 +3796,11 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
+        // Keep the old descriptor slot alive for commands already recorded;
+        // allocate another slot rather than modifying it in place.
+        if self.root_uav_slots.get(&key).is_some_and(|(_, s)| s.as_ref().is_some_and(|s| s.superseded())) {
+            self.root_uav_slots.remove(&key);
+        }
         let (index, shadow) = match self.root_uav_slots.get(&key) {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
