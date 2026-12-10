@@ -48,6 +48,49 @@ macro_rules! once {
     }};
 }
 
+/// CPU uploads are assigned a generation when staged, and become visible
+/// to subsequent GPU submissions when the upload queue is drained.
+#[derive(Default)]
+struct UploadOrder {
+    staged: u64,
+    drained: u64,
+    writes: Vec<(u64, usize, usize)>,
+    copies: BTreeMap<u64, usize>,
+}
+impl UploadOrder {
+    fn stage(&mut self, from: usize, to: usize) -> u64 {
+        self.staged += 1;
+        self.writes.push((self.staged, from, to));
+        self.staged
+    }
+    fn drain(&mut self, generation: u64) {
+        self.drained = self.drained.max(generation);
+        self.prune();
+    }
+    fn begin_copy(&mut self) -> u64 {
+        *self.copies.entry(self.drained).or_default() += 1;
+        self.drained
+    }
+    fn end_copy(&mut self, generation: u64) {
+        if let Some(n) = self.copies.get_mut(&generation) {
+            *n -= 1;
+            if *n == 0 { self.copies.remove(&generation); }
+        }
+        self.prune();
+    }
+    fn prune(&mut self) {
+        let oldest = self.copies.keys().next().copied().unwrap_or(self.drained);
+        self.writes.retain(|&(generation, _, _)| generation > oldest.min(self.drained));
+    }
+    fn landing_ranges<'a>(&self, generation: u64, ranges: &'a [(usize, usize)]) -> std::borrow::Cow<'a, [(usize, usize)]> {
+        let mut result = std::borrow::Cow::Borrowed(ranges);
+        for &(_, from, to) in self.writes.iter().filter(|&&(g, _, _)| g > generation) {
+            subtract_write(result.to_mut(), from, to);
+        }
+        result
+    }
+}
+
 /// A readback object.
 pub(crate) struct Readback {
     pub(crate) start: usize,
@@ -57,6 +100,7 @@ pub(crate) struct Readback {
     coherent: bool,
     /// False once released. Holds release off while a landing is writing.
     alive: Mutex<bool>,
+    order: Mutex<UploadOrder>,
     /// Its copy on the card, once made (the check's compares).
     #[cfg(feature = "diagnostics")]
     copy: Mutex<Weak<Shadow>>,
@@ -292,6 +336,7 @@ pub(crate) fn created(start: usize, len: usize, coherent: bool) {
         #[cfg(feature = "diagnostics")]
         coherent,
         alive: Mutex::new(true),
+        order: Mutex::default(),
         #[cfg(feature = "diagnostics")]
         copy: Mutex::new(Weak::new()),
         buffers: Mutex::default(),
@@ -392,7 +437,6 @@ impl Writes {
 }
 
 /// Subtract a newer CPU write from a pending GPU landing.
-#[cfg(test)]
 fn subtract_write(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
     if from >= to { return; }
     let mut remaining = Vec::with_capacity(ranges.len());
@@ -409,7 +453,24 @@ fn subtract_write(ranges: &mut Vec<(usize, usize)>, from: usize, to: usize) {
 
 #[cfg(test)]
 mod write_range_tests {
-    use super::subtract_write;
+    use super::{subtract_write, UploadOrder};
+
+    #[test]
+    fn staged_upload_protects_older_but_not_newer_copies() {
+        let mut order = UploadOrder::default();
+        let old = order.begin_copy();
+        let upload = order.stage(20, 40);
+        assert_eq!(&*order.landing_ranges(old, &[(0, 100)]), &[(0, 20), (40, 100)]);
+        let before_drain = order.begin_copy();
+        order.drain(upload);
+        let new = order.begin_copy();
+        assert_eq!(&*order.landing_ranges(before_drain, &[(0, 100)]), &[(0, 20), (40, 100)]);
+        assert_eq!(&*order.landing_ranges(new, &[(0, 100)]), &[(0, 100)]);
+        order.end_copy(old);
+        order.end_copy(before_drain);
+        assert!(order.writes.is_empty());
+        order.end_copy(new);
+    }
 
     #[test]
     fn splits_landing() {
@@ -431,10 +492,20 @@ pub(super) struct Copy {
     buffer: ID3D12Resource,
     /// Sorted, joined ranges copied, as offsets in the object.
     ranges: Vec<(usize, usize)>,
+    /// Upload generation visible to the submission recording this copy.
+    generation: Option<u64>,
     /// A copy that only compares (the check): title memory's hash at a
     /// read, with the object's `seq` and `sent` then.
     #[cfg(feature = "diagnostics")]
     verify: Option<([u8; 32], u64, u64)>,
+}
+
+impl Drop for Copy {
+    fn drop(&mut self) {
+        if let Some(generation) = self.generation {
+            self.rb.order.lock().unwrap_or_else(|e| e.into_inner()).end_copy(generation);
+        }
+    }
 }
 
 impl Copy {
@@ -489,7 +560,9 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             add(NO_BUFFER, 1);
             continue;
         };
+        let generation = rb.order.lock().unwrap_or_else(|e| e.into_inner()).begin_copy();
         out.push(Copy {
+            generation: Some(generation),
             rb,
             shadow,
             buffer,
@@ -513,7 +586,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
                 continue;
             };
             let len = rb.len;
-            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], verify: Some(v) });
+            out.push(Copy { rb, shadow, buffer, ranges: vec![(0, len)], generation: None, verify: Some(v) });
         }
     }
     out
@@ -602,8 +675,13 @@ pub(crate) fn land(backs: Vec<Back>) {
             add(GONE, 1);
             continue;
         }
+        // Serialise staging snapshots with landing. An older copy must not
+        // overwrite a CPU upload staged after its submission was prepared.
+        let order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+        let ranges = order.landing_ranges(c.generation.expect("non-verify copy"), &c.ranges);
+        if ranges.is_empty() { continue; }
         let mut data = std::ptr::null_mut();
-        let read = D3D12_RANGE { Begin: c.ranges[0].0, End: c.ranges.last().unwrap().1 };
+        let read = D3D12_RANGE { Begin: ranges[0].0, End: ranges.last().unwrap().1 };
         // SAFETY: our read-back buffer, written by the submission that has
         // run; the range lies inside it.
         if unsafe { c.buffer.Map(0, Some(&read), Some(&mut data)) }.is_err() || data.is_null() {
@@ -612,7 +690,7 @@ pub(crate) fn land(backs: Vec<Back>) {
             continue;
         }
         rb.begin_land();
-        for &(from, to) in &c.ranges {
+        for &(from, to) in ranges.iter() {
             let at = rb.start + from;
             let len = to - from;
             crate::watch::our_write(at, len, || {
@@ -629,14 +707,27 @@ pub(crate) fn land(backs: Vec<Back>) {
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
         add(LANDED, 1);
-        add(LANDED_BYTES, c.bytes());
+        add(LANDED_BYTES, ranges.iter().map(|&(from, to)| (to - from) as u64).sum());
+        drop(order);
     }
 }
 
 /// `bytes`, the object's title memory, went up to its card copy
 /// (`crate::shadow`'s uploads): what the layer left on the card.
-pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    rb.finish_upload(*blake3::hash(bytes).as_bytes());
+pub(crate) fn stage_upload(rb: &Readback, into: &mut [u8]) -> u64 {
+    let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    let mut beside = vec![0u8; rb.len];
+    if !crate::host::read_title(rb.start as *const u8, &mut beside) {
+        beside.fill(0);
+    }
+    into.copy_from_slice(&beside);
+    rb.finish_upload(*blake3::hash(&beside).as_bytes());
+    order.stage(0, rb.len)
+}
+
+/// The upload has been taken for a submission, before its lists run.
+pub(crate) fn upload_drained(rb: &Readback, generation: u64) {
+    rb.order.lock().unwrap_or_else(|e| e.into_inner()).drain(generation);
 }
 
 // ----- The title's locks -----
