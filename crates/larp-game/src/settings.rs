@@ -54,6 +54,7 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    CoherentTaken,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -83,7 +84,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
-            Target::NvapiCvv => Some("off"),
+            Target::NvapiCvv | Target::CoherentTaken => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
         }
@@ -105,6 +106,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::CoherentTaken
             | Target::FirstPerson
             | Target::Language => false,
         }
@@ -467,6 +469,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("host GPU upload buffers are chosen once at device startup"),
         env: Some("LARP_CVV"),
+    },
+    Setting {
+        key: "coherent_taken",
+        page: Page::Picture,
+        label: "Coherent GPU ownership (experimental)",
+        about: "Experimental GPU ownership for eligible coherent heap buffers. May reduce copying; can cause corruption or crashes. Off by default. Restart required.",
+        target: Target::CoherentTaken,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Start("resource ownership is chosen during creation"),
+        env: Some("LARP_COHERENT_TAKEN"),
     },
     Setting {
         key: "first_person",
