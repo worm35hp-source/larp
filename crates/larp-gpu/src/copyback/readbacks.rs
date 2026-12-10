@@ -54,12 +54,20 @@ macro_rules! once {
 struct UploadOrder {
     staged: u64,
     drained: u64,
+    backing: u64,
     writes: Vec<(u64, usize, usize)>,
     copies: BTreeMap<u64, usize>,
     /// Explicit Discard/NoOverwrite locks currently held by the title.
     open: BTreeMap<(usize, usize), usize>,
 }
 impl UploadOrder {
+    fn discard(&mut self, old: u64, next: u64, len: usize) -> bool {
+        if self.backing != old || self.open.len() != 1 || self.open.get(&(0, len)) != Some(&1) {
+            return false;
+        }
+        self.backing = next;
+        true
+    }
     fn stage(&mut self, from: usize, to: usize) -> u64 {
         self.staged += 1;
         self.writes.push((self.staged, from, to));
@@ -478,6 +486,18 @@ mod write_range_tests {
     }
 
     #[test]
+    fn discard_requires_a_single_full_lock() {
+        let mut order = UploadOrder::default();
+        order.open.insert((0, 40), 2);
+        assert!(!order.discard(0, 1, 40));
+        order.open.insert((0, 40), 1);
+        assert!(!order.discard(0, 1, 80));
+        assert!(order.discard(0, 1, 40));
+        assert_eq!(order.backing, 1);
+        assert!(!order.discard(0, 2, 40));
+    }
+
+    #[test]
     fn open_window_is_protected_until_staging() {
         let mut order = UploadOrder::default();
         let old = order.begin_copy();
@@ -561,7 +581,7 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             if ranges.is_empty() {
                 continue;
             }
-            match writes.iter_mut().find(|(object, _, _)| Arc::ptr_eq(object, &rb)) {
+            match writes.iter_mut().find(|(_, copy, _)| Arc::ptr_eq(copy, &shadow)) {
                 Some((_, _, merged)) => merged.extend(ranges),
                 None => writes.push((rb, shadow, ranges)),
             }
@@ -579,7 +599,11 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
             add(NO_BUFFER, 1);
             continue;
         };
-        let generation = rb.order.lock().unwrap_or_else(|e| e.into_inner()).begin_copy();
+        let generation = {
+            let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+            if order.backing != shadow.backing() { continue; }
+            order.begin_copy()
+        };
         out.push(Copy {
             generation: Some(generation),
             rb,
@@ -697,6 +721,7 @@ pub(crate) fn land(backs: Vec<Back>) {
         // Serialise staging snapshots with landing. An older copy must not
         // overwrite a CPU upload staged after its submission was prepared.
         let order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+        if order.backing != c.shadow.backing() { continue; }
         let ranges = order.landing_ranges(c.generation.expect("non-verify copy"), &c.ranges);
         if ranges.is_empty() { continue; }
         let mut data = std::ptr::null_mut();
@@ -748,8 +773,19 @@ pub(crate) fn stage_upload(rb: &Readback, at: usize, into: &mut [u8]) -> u64 {
 }
 
 /// The upload has been taken for a submission, before its lists run.
-pub(crate) fn upload_drained(rb: &Readback, generation: u64) {
-    rb.order.lock().unwrap_or_else(|e| e.into_inner()).drain(generation);
+pub(crate) fn upload_drained(rb: &Readback, backing: u64, generation: u64) {
+    let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    if order.backing == backing { order.drain(generation); }
+}
+
+/// The full explicit lock is already open. Reject all subsequent landings
+/// from the replaced allocation, including submissions recorded later.
+pub(crate) fn discard_backing(rb: &Readback, old: u64, next: u64) -> bool {
+    let mut order = rb.order.lock().unwrap_or_else(|e| e.into_inner());
+    if !order.discard(old, next, rb.len) { return false; }
+    rb.seq.fetch_add(2, Ordering::Release);
+    rb.landed_sent.store(0, Relaxed);
+    true
 }
 
 // ----- The title's locks -----
