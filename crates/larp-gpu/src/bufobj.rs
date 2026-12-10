@@ -121,9 +121,11 @@ pub(crate) enum Leave {
     /// A write of the layer's into its title memory (a copy-back of a
     /// mirrored copy over it, a title copy done in title memory).
     LayerWrite = 4,
+    /// A GPU-readable allocation is kept in host memory to respect the VRAM budget.
+    RamPlacement = 5,
 }
 
-const LEAVES: usize = 4;
+const LEAVES: usize = 5;
 
 #[cfg(feature = "diagnostics")]
 const LEAVE_WORDS: [&str; LEAVES] = [
@@ -131,6 +133,7 @@ const LEAVE_WORDS: [&str; LEAVES] = [
     "shader writes declared",
     "a copy's destination",
     "a write of the layer's",
+    "VRAM budget or allocation fallback",
 ];
 
 /// A buffer object of the class (or one that left it).
@@ -212,6 +215,10 @@ impl Object {
         self.open.load(Relaxed) > 0
     }
 
+    pub(crate) fn ram_placement(&self) -> bool {
+        self.left.load(Acquire) == Leave::RamPlacement as u8
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation.load(Acquire)
     }
@@ -245,13 +252,13 @@ impl Object {
         {
             // Correlate actual violations of the uploaded policy with the
             // original allocator fields. Count only the first departure.
-            static EVENTS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
-            static BYTES: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+            static EVENTS: [AtomicU64; 16 * LEAVES] = [const { AtomicU64::new(0) }; 16 * LEAVES];
+            static BYTES: [AtomicU64; 16 * LEAVES] = [const { AtomicU64::new(0) }; 16 * LEAVES];
             let cpu_kind = usize::from(self.mem_flags & 3);
             let gpu_kind = usize::from((self.mem_flags >> 3) & 3);
             let reason = why as usize - 1;
-            let index = (gpu_kind * 4 + cpu_kind) * 4 + reason;
-            if index < EVENTS.len() && reason < 4 {
+            let index = (gpu_kind * 4 + cpu_kind) * LEAVES + reason;
+            if reason < LEAVES {
                 let bytes = BYTES[index].fetch_add(self.len as u64, Relaxed).wrapping_add(self.len as u64);
                 let count = EVENTS[index].fetch_add(1, Relaxed).wrapping_add(1);
                 if count.is_power_of_two() {
@@ -1535,7 +1542,7 @@ pub(crate) fn report(frames: f64) {
         .map(|i| format!("{} {:.2} ({} since the start)", LEAVE_WORDS[i], per(LEFT + i), ever[LEFT + i]))
         .collect();
     tracing::debug!(
-        "  buffer objects that left the class, per frame by reason (expected 0): {}; objects' copies \
+        "  buffer objects that left the class, per frame by reason: {}; objects' copies \
          in the by-address directory when a program that stores by address was recorded (not taken as a write) {:.1} \
          ({} since the start)",
         leaves.join(", "),
