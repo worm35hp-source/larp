@@ -4013,7 +4013,7 @@ fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) {
     };
     let len = size as u64;
     if len == 0 || at.checked_add(len).is_none_or(|end| end > shadow.len)
-        || shadow.readback.is_some() || (cfg!(feature = "diagnostics") && shadow.uploaded.is_some())
+        || shadow.readback.is_some()
     {
         owned_upload(shadow, Upload::Written);
         return;
@@ -4029,7 +4029,7 @@ fn owned_upload_range(shadow: &Arc<Shadow>, address: usize, size: usize) {
                     into.fill(0);
                 }
                 if let Some(object) = &shadow.uploaded {
-                    crate::bufobj::sent(object, crate::bufobj::Sent::Close, into);
+                    crate::bufobj::sent_range(object, at as usize, into);
                 } else {
                     OWNED_UPLOADS[2].fetch_add(1, Ordering::Relaxed);
                     OWNED_UPLOADS[3].fetch_add(len, Ordering::Relaxed);
